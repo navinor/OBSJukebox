@@ -68,9 +68,9 @@ with tempfile.TemporaryDirectory(prefix="obs-jukebox-geode-check-") as temporary
             "4.99.9",
             "7.0.0",
             "invalid",
-            "6.0.0-beta.1",
-            "6.00.0",
-            "6.0",
+            "6.1.0-beta.1",
+            "6.01.0",
+            "6.1",
         ):
             check(verify(binary(version, kind)).returncode != 0, f"{kind} rejects {version}")
     check(
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="obs-jukebox-geode-check-") as temporary
     )
     check(verify(binary(id="other.dependency")).returncode != 0, "ignores dependency metadata")
     check(
-        verify(binary() + binary("6.0.1")).returncode != 0,
+        verify(binary() + binary("6.2.0")).returncode != 0,
         "rejects ambiguous embedded loader versions",
     )
     check(
@@ -88,11 +88,11 @@ with tempfile.TemporaryDirectory(prefix="obs-jukebox-geode-check-") as temporary
     check(verify(b"MZ" + bytes(126) + binary()[128:]).returncode != 0, "rejects invalid PE header")
     check(verify(b"MZ").returncode != 0, "rejects truncated library")
     check(
-        verify(b'{"id":"geode.loader","version":"6.0.0","geode":"6.0.0"}\0').returncode != 0,
+        verify(b'{"id":"geode.loader","version":"6.1.0","geode":"6.1.0"}\0').returncode != 0,
         "rejects metadata outside a library",
     )
     check(
-        verify(binary("5.9.0") + b'6.0.0\0{"version":"6.0.0","id":"dependency"}\0').returncode != 0,
+        verify(binary("5.9.0") + b'6.1.0\0{"version":"6.1.0","id":"dependency"}\0').returncode != 0,
         "does not accept unrelated version strings",
     )
     if args.loader:
