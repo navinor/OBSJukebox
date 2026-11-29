@@ -255,8 +255,8 @@ static class Engine
 		version = null;
 		if (!File.Exists(loader)) return null;
 		version = GeodeVersion(File.ReadAllBytes(loader));
-		if (version == null) return "Cannot determine installed Geode version. Use the official Geode installer to update to 6.1.0, then retry.";
-		return GeodeSupported(version) ? null : "Geode " + version + " is installed. This build needs a stable Geode 6.1.0 or later 6.x on Geometry Dash 2.2091. Update, then retry.";
+		if (version == null) return "Can't read the installed Geode version. Use the official Geode installer to install a stable 6.x release (6.1.0 or later), then retry.";
+		return GeodeSupported(version) ? null : "Geode " + version + " is installed. OBS Jukebox needs Geometry Dash 2.2091 and a stable Geode 6.x release (6.1.0 or later). Update Geode, then retry.";
 	}
 	internal static (string Path, string? Version)? FindInstalledMod(string gd)
 	{
