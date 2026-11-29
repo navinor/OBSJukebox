@@ -266,5 +266,33 @@ int main() {
         stages.count == 8 && stages.stages[7].instance == 107 && stages.overflow,
         "more than eight qualified stages keep the first eight and report overflow"
     );
+
+    std::optional<WetDry> saved;
+    WetDry const fresh, custom{1.f, .5f, .5f};
+    check(
+        nextMix(true, fresh, saved) == mutedInGame && saved == fresh,
+        "muting a shifter saves the mix it had"
+    );
+    check(!nextMix(true, mutedInGame, saved) && saved == fresh, "a muted shifter is left muted");
+    check(
+        nextMix(false, mutedInGame, saved) == fresh && !saved,
+        "unmuting gives a muted shifter back the mix it had"
+    );
+    check(
+        !nextMix(false, mutedInGame, saved) && !saved,
+        "a shifter its owner set to the muted mix is never changed while the game is shifted"
+    );
+    nextMix(true, custom, saved);
+    check(nextMix(false, mutedInGame, saved) == custom, "unmuting restores an owner's own mix");
+    nextMix(true, fresh, saved);
+    check(
+        !nextMix(false, custom, saved) && !saved,
+        "a mix the owner changed while the shifter was muted stays the owner's"
+    );
+    nextMix(true, fresh, saved);
+    check(
+        nextMix(true, custom, saved) == mutedInGame && saved == custom,
+        "a shifter the owner unmuted is muted again, with the owner's new mix saved"
+    );
     std::cout << checks << " game identity checks passed\n";
 }

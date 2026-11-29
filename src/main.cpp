@@ -23,6 +23,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <span>
 #include <chrono>
 #include <cmath>
@@ -215,28 +216,65 @@ static std::vector<ObservedDsp>& dspScratch() {
     return scratch;
 }
 
-// With "Pitch shift the game" off, a shifter OBS follows keeps running with its wet output muted, so
-// the mod that owns it still decides its bypass, active state and pitch.
-static void setHeardInGame(FMOD::DSP* dsp) {
-    bool const heard = pitchShiftGame || !enabled;
-    float pre = 1.f, wet = 1.f, dry = 0.f;
-    if (dsp->getWetDryMix(&pre, &wet, &dry) != FMOD_OK) return;
-    bool const muted = pre == 1.f && wet == 0.f && dry == 1.f;
-    if (heard == muted) dsp->setWetDryMix(1.f, heard ? 1.f : 0.f, heard ? 0.f : 1.f);
+// Every pitch shifter on the controls sampled since the last publish, and the ones OBS follows. A
+// publish mutes or restores each in game, while the pointers are still the ones FMOD just gave.
+static std::vector<FMOD::DSP*>& walkedShifters() {
+    static std::vector<FMOD::DSP*> walked;
+    return walked;
+}
+
+static std::vector<uint64_t>& followedShifters() {
+    static std::vector<uint64_t> followed;
+    return followed;
+}
+
+static void follow(StageList const& list) {
+    for (unsigned i = 0; i < list.count; ++i)
+        followedShifters().push_back(list.stages[i].instance);
+}
+
+// With "Pitch shift the game" off, muting the wet output leaves the shifter running, so the mod that
+// owns it still decides its bypass, active state and pitch, and OBS keeps following them.
+static bool muteInGame() {
+    return enabled && !pitchShiftGame;
+}
+
+static void setHeardInGame() {
+    static std::unordered_map<FMOD::DSP*, WetDry> muted;
+    auto& walked = walkedShifters();
+    auto& followed = followedShifters();
+    std::sort(walked.begin(), walked.end());
+    walked.erase(std::unique(walked.begin(), walked.end()), walked.end());
+    for (auto* dsp : walked) {
+        WetDry now;
+        if (dsp->getWetDryMix(&now.pre, &now.wet, &now.dry) != FMOD_OK) continue;
+        auto found = muted.find(dsp);
+        auto saved = found == muted.end() ? std::nullopt : std::optional(found->second);
+        bool const mute = muteInGame() &&
+            std::find(followed.begin(), followed.end(), uint64_t(reinterpret_cast<uintptr_t>(dsp))) !=
+                followed.end();
+        auto next = nextMix(mute, now, saved);
+        if (next && dsp->setWetDryMix(next->pre, next->wet, next->dry) != FMOD_OK) continue;
+        if (saved) muted[dsp] = *saved;
+        else if (found != muted.end()) muted.erase(found);
+    }
+    walked.clear();
+    followed.clear();
 }
 
 // Reads the pitch shifters FMOD will process on `control`, from the input end (highest index) to
-// the output end (index 0), and mutes or restores them in game. `below` stops the walk before a
-// tap, so only later DSPs are read.
+// the output end (index 0). `below` leaves out DSPs before a tap; every shifter is still walked.
 static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<ObservedDsp>& out) {
     int total = 0;
     if (!control || control->getNumDSPs(&total) != FMOD_OK) return;
-    for (int i = std::min(below, total) - 1; i >= 0; --i) {
+    for (int i = total - 1; i >= 0; --i) {
         FMOD::DSP* dsp = nullptr;
         FMOD_DSP_TYPE type = FMOD_DSP_TYPE_UNKNOWN;
         if (control->getDSP(i, &dsp) != FMOD_OK || !dsp || dsp->getType(&type) != FMOD_OK ||
             type != FMOD_DSP_TYPE_PITCHSHIFT)
             continue;
+        walkedShifters().push_back(dsp);
+        if (i >= below) continue;
         bool bypass = false, active = false;
         float pitch = 1.f, fft = 0.f;
         if (dsp->getBypass(&bypass) != FMOD_OK || bypass || dsp->getActive(&active) != FMOD_OK ||
@@ -245,7 +283,6 @@ static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<Ob
             dsp->getParameterFloat(FMOD_DSP_PITCHSHIFT_FFTSIZE, &fft, nullptr, 0) != FMOD_OK)
             continue;
         out.push_back({int(type), pitch, fft, true, uint64_t(reinterpret_cast<uintptr_t>(dsp))});
-        setHeardInGame(dsp);
     }
 }
 
@@ -267,7 +304,8 @@ static void warnStageOverflow() {
 }
 
 // The music group's stages and, for the SFX bus, the stages after the effects tap. Sampled on the
-// main thread only; the global packet carries them, so OBS applies them once to its own mix.
+// main thread only; the global packet carries them, so OBS applies them once to its own mix. With
+// the game's shifters muted the tap hears none of them, so OBS follows the whole SFX group.
 static void sampleGroupStages() {
     state.stages = {};
     state.stageCount = 0;
@@ -279,18 +317,20 @@ static void sampleGroupStages() {
     observed.clear();
     observeGroupChain(engine->m_backgroundMusicChannel, observed);
     auto music = pitchStages(observed);
+    follow(music);
     state.stages = music.stages;
     state.stageCount = music.count;
     if (music.overflow) warnStageOverflow();
     observed.clear();
     auto const tap = audio_tap::dspIndex();
     if (!tap || !engine->m_globalChannel) return;
-    observeDsps(engine->m_globalChannel, *tap, observed);
+    observeDsps(engine->m_globalChannel, muteInGame() ? INT_MAX : *tap, observed);
     FMOD::ChannelGroup* parent = nullptr;
     if (engine->m_globalChannel->getParentGroup(&parent) == FMOD_OK &&
         parent != engine->m_globalChannel)
         observeGroupChain(parent, observed);
     auto effects = pitchStages(observed);
+    follow(effects);
     state.effectsStages = effects.stages;
     state.effectsStageCount = effects.count;
     if (effects.overflow) warnStageOverflow();
@@ -299,6 +339,7 @@ static void sampleGroupStages() {
 static void publish(std::string const& status, bool playing) {
     settings(state);
     sampleGroupStages();
+    setHeardInGame();
     state.channelID = -1;
     state.timestamp = monotonicNowNs();
     state.status = status;
@@ -368,6 +409,7 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     observed.clear();
     observeDsps(channel, INT_MAX, observed);
     voice.observedStages = pitchStages(observed);
+    follow(voice.observedStages);
     if (voice.observedStages.overflow) warnStageOverflow();
     if (play) {
         if (auto entry = play->m_gameState.m_songChannelStates.find(id);

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace separate_song {
@@ -43,5 +44,29 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
         stage.instance = dsp.instance;
     }
     return list;
+}
+
+// A DSP's setWetDryMix levels. FMOD's default is (1, 1, 0).
+struct WetDry {
+    float pre = 1.f, wet = 1.f, dry = 0.f;
+    bool operator==(WetDry const&) const = default;
+};
+
+// A shifter muted in game: its wet output off and its input passed through dry.
+inline constexpr WetDry mutedInGame{1.f, 0.f, 1.f};
+
+// The mix to give a shifter now, or nullopt to leave it. `saved` is the mix it had before this mod
+// muted it; a shifter whose mix its owner changed since is the owner's again.
+inline std::optional<WetDry> nextMix(bool mute, WetDry now, std::optional<WetDry>& saved) {
+    bool const ours = saved && now == mutedInGame;
+    if (mute) {
+        if (ours) return std::nullopt;
+        saved = now;
+        return mutedInGame;
+    }
+    if (!saved) return std::nullopt;
+    auto back = ours ? saved : std::nullopt;
+    saved.reset();
+    return back;
 }
 } // namespace separate_song
