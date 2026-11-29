@@ -305,7 +305,7 @@ static void warnStageOverflow() {
 
 // The music group's stages and, for the SFX bus, the stages after the effects tap. Sampled on the
 // main thread only; the global packet carries them, so OBS applies them once to its own mix. With
-// the game's shifters muted the tap hears none of them, so OBS follows the whole SFX group.
+// the game's shifters muted the tap hears none of the group's, so OBS follows the whole SFX group.
 static void sampleGroupStages() {
     state.stages = {};
     state.stageCount = 0;
