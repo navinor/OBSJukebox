@@ -248,6 +248,15 @@ static class Engine
 		return versions.Count == 1 ? versions.First() : null;
 	}
 	internal static bool GeodeSupported(string version) => Regex.IsMatch(version, @"^6\.[1-9]\d*\.\d+$");
+	// Why an installed Geode can't take this build, or null when it can or none is installed.
+	internal static string? GeodeRefusal(string gd)
+	{
+		var loader = Path.Combine(gd, "Geode.dll");
+		if (!File.Exists(loader)) return null;
+		var version = GeodeVersion(File.ReadAllBytes(loader));
+		if (version == null) return "Cannot determine installed Geode version. Use the official Geode installer to update to 6.1.0, then retry.";
+		return GeodeSupported(version) ? null : "Geode " + version + " is installed. This build needs a stable Geode 6.1.0 or later 6.x on Geometry Dash 2.2091. Update, then retry.";
+	}
 	internal static (string Path, string? Version)? FindInstalledMod(string gd)
 	{
 		var found = FindPackages(gd, "local.separate_song");
@@ -340,10 +349,9 @@ static class Engine
 			if (File.Exists(dest) && HashFile(dest) == Hash(data)) { log("Keep unchanged: " + dest); return; }
 			result.Add(new(dest, data, reason));
 		}
+		if (GeodeRefusal(o.GD) is string refusal) throw new IOException(refusal);
 		var loader = Path.Combine(o.GD, "Geode.dll");
 		var version = File.Exists(loader) ? GeodeVersion(File.ReadAllBytes(loader)) : null;
-		if (File.Exists(loader) && version == null) throw new IOException("Cannot determine installed Geode version. Use the official Geode installer to update to 6.1.0, then retry.");
-		if (version != null && !GeodeSupported(version)) throw new IOException("Geode " + version + " is installed. This build needs Geometry Dash 2.2091 and a stable Geode 6.1.0 or later 6.x. Update both, then retry.");
 		if (version == null)
 		{
 			if (File.Exists(Path.Combine(o.GD, "XInput1_4.dll"))) throw new IOException("An existing XInput1_4.dll belongs to another loader. Install Geode with its official installer before retrying; this setup will not overwrite an unknown loader.");
@@ -898,7 +906,7 @@ sealed class SetupForm : Form
 static class UpdateMode
 {
 	internal const string LockName = @"Local\OBSJukeboxUpdate";
-	internal sealed record Host(Func<string, bool> Running, Action Sleep, Action Install, Action StartGD, Func<string?> InstalledVersion);
+	internal sealed record Host(Func<string, bool> Running, Action Sleep, Action Install, Action StartGD, Func<string?> InstalledVersion, Func<string?> GeodeRefusal);
 
 	internal static int Entry(string[] args)
 	{
@@ -927,7 +935,8 @@ static class UpdateMode
 		() => Thread.Sleep(2000),
 		() => Engine.Execute(o, s => Log(o, s)),
 		() => Engine.RestartApps([Path.Combine(o.GD, "GeometryDash.exe")], s => Log(o, s)),
-		() => Engine.InstalledVersion(o.GD));
+		() => Engine.InstalledVersion(o.GD),
+		() => Engine.GeodeRefusal(o.GD));
 
 	static void Log(Options o, string line)
 	{
@@ -940,6 +949,12 @@ static class UpdateMode
 		try
 		{
 			if (Engine.IsNewer(host.InstalledVersion(), Program.ReleaseVersion)) return 0;
+			// Before "waiting", which makes the mod close GD for an install that would fail.
+			if (host.GeodeRefusal() is string refusal)
+			{
+				Write(o, "failed", refusal);
+				return 1;
+			}
 			Write(o, "waiting");
 			Log(o, "Waiting for Geometry Dash and OBS to close");
 			while (true)

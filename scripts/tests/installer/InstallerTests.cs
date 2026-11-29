@@ -26,7 +26,7 @@ static class InstallerTests
 		return Process.Start(new ProcessStartInfo(exe, "-n 120 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
 	}
 
-	static UpdateMode.Host FakeHost(List<string> events, (bool Gd, bool Obs)[] states, Action install, string? installed = null)
+	static UpdateMode.Host FakeHost(List<string> events, (bool Gd, bool Obs)[] states, Action install, string? installed = null, string? geodeRefusal = null)
 	{
 		var at = -1;
 		return new(
@@ -34,7 +34,8 @@ static class InstallerTests
 			() => events.Add("sleep"),
 			() => { events.Add("install"); install(); },
 			() => events.Add("start-gd"),
-			() => installed);
+			() => installed,
+			() => geodeRefusal);
 	}
 	static JsonNode ReadResult(string path) => JsonNode.Parse(File.ReadAllText(path))!;
 	static void Main()
@@ -365,6 +366,8 @@ static class InstallerTests
 			var events = new List<string>();
 			Check(UpdateMode.Run(o, FakeHost(events, [(true, false), (false, true), (false, false)], () => { })) == 0 && events.SequenceEqual(["sleep", "sleep", "install"]) && ReadResult(result)["status"]!.ToString() == "installed", "an update waits for GD and OBS, then installs");
 			Check(!events.Contains("start-gd"), "without the reopen flag, GD stays closed");
+			events.Clear();
+			Check(UpdateMode.Run(o, FakeHost(events, [(true, false), (false, false)], () => { }, geodeRefusal: "Geode 6.0.0 is installed.")) == 1 && events.Count == 0 && ReadResult(result)["status"]!.ToString() == "failed" && ReadResult(result)["message"]!.ToString() == "Geode 6.0.0 is installed.", "an update refused by the installed Geode fails before waiting, so the mod never closes GD for it");
 			File.WriteAllText(flag, ""); events.Clear();
 			UpdateMode.Run(o, FakeHost(events, [(false, false)], () => { }));
 			Check(events.SequenceEqual(["install", "start-gd"]) && !File.Exists(flag), "the reopen flag starts GD after the install, once");
