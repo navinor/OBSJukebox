@@ -250,6 +250,7 @@ static class InstallerTests
 		byte[] Loader(params string[] versions) => Encoding.UTF8.GetBytes("MZ\0junk {\"id\":\"other\"}\0" + string.Concat(versions.Select(v => $$"""{"geode":"{{v}}","id":"geode.loader","version":"{{v}}"}""" + "\0\x90\xff\0")));
 		Check(Engine.GeodeVersion(Loader("6.0.0")) == "6.0.0" && Engine.GeodeVersion(Loader("6.0.0-beta.3")) == "6.0.0-beta.3", "the Geode loader version comes from its embedded metadata, so a beta isn't mistaken for 6.0.0");
 		Check(Engine.GeodeVersion(Loader()) == null && Engine.GeodeVersion(Loader("6.0.0", "5.11.2")) == null, "a loader with no or conflicting embedded versions is not trusted");
+		Check(new[] { "6.1.0", "6.1.4", "6.10.0" }.All(Engine.GeodeSupported) && !new[] { "6.0.0", "6.0.9", "6.1.0-beta.1", "5.11.2", "7.1.0", "16.1.0" }.Any(Engine.GeodeSupported), "only stable Geode 6.1.0 or a later 6.x is accepted, since Geode won't load a mod built for 6.1 on 6.0");
 		var exe = Path.Combine(Path.GetTempPath(), "obs-jukebox-gd-" + Guid.NewGuid().ToString("N") + ".exe");
 		try
 		{

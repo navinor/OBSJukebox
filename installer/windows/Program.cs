@@ -247,6 +247,7 @@ static class Engine
 		}
 		return versions.Count == 1 ? versions.First() : null;
 	}
+	internal static bool GeodeSupported(string version) => Regex.IsMatch(version, @"^6\.[1-9]\d*\.\d+$");
 	internal static (string Path, string? Version)? FindInstalledMod(string gd)
 	{
 		var found = FindPackages(gd, "local.separate_song");
@@ -341,13 +342,13 @@ static class Engine
 		}
 		var loader = Path.Combine(o.GD, "Geode.dll");
 		var version = File.Exists(loader) ? GeodeVersion(File.ReadAllBytes(loader)) : null;
-		if (File.Exists(loader) && version == null) throw new IOException("Cannot determine installed Geode version. Use the official Geode installer to update to 6.0.0, then retry.");
-		if (version != null && !Regex.IsMatch(version, @"^6\.\d+\.\d+$")) throw new IOException("Geode " + version + " is installed. This build needs Geometry Dash 2.2091 and a stable Geode 6. Update both, then retry.");
+		if (File.Exists(loader) && version == null) throw new IOException("Cannot determine installed Geode version. Use the official Geode installer to update to 6.1.0, then retry.");
+		if (version != null && !GeodeSupported(version)) throw new IOException("Geode " + version + " is installed. This build needs Geometry Dash 2.2091 and a stable Geode 6.1.0 or later 6.x. Update both, then retry.");
 		if (version == null)
 		{
 			if (File.Exists(Path.Combine(o.GD, "XInput1_4.dll"))) throw new IOException("An existing XInput1_4.dll belongs to another loader. Install Geode with its official installer before retrying; this setup will not overwrite an unknown loader.");
-			if (!payload.ContainsKey("geode/Geode.dll") || !payload.Keys.Any(k => k.StartsWith("geode/geode/resources/geode.loader/"))) throw new IOException("This setup has no complete Geode payload; install Geode 6.0.0 first.");
-			foreach (var file in payload.Where(p => p.Key.StartsWith("geode/"))) Add(Path.Combine(o.GD, file.Key[6..].Replace('/', Path.DirectorySeparatorChar)), file.Value, "Official Geode 6.0.0 install");
+			if (!payload.ContainsKey("geode/Geode.dll") || !payload.Keys.Any(k => k.StartsWith("geode/geode/resources/geode.loader/"))) throw new IOException("This setup has no complete Geode payload; install Geode 6.1.0 first.");
+			foreach (var file in payload.Where(p => p.Key.StartsWith("geode/"))) Add(Path.Combine(o.GD, file.Key[6..].Replace('/', Path.DirectorySeparatorChar)), file.Value, "Official Geode 6.1.0 install");
 		}
 		else log("Keep compatible Geode " + version);
 		var jukebox = FindJukebox(o.GD);

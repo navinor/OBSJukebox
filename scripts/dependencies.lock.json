@@ -2,11 +2,11 @@
   "sources": {
     "geode-sdk": [
       "https://github.com/geode-sdk/geode.git",
-      "fcbf84c15a18924df29c01636d46450f935c220c"
+      "2c0cff17d903d2dff7e416e63a009e7cd6f9039a"
     ],
     "bindings": [
       "https://github.com/geode-sdk/bindings.git",
-      "42c3eed43010fa531e9bc5d0aca6f3c3c4f49608"
+      "c6ebc0888048bebfb55dabb91b9676604317208e"
     ],
     "obs-sdk": [
       "https://github.com/obsproject/obs-studio.git",
@@ -19,22 +19,22 @@
   },
   "assets": {
     "geode-win": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.0.0/geode-v6.0.0-win.zip",
-      "sha256": "7efe0db0e53e4c2cee1f78d4f0268de7d220992780566140491f473e35b5a8a6",
-      "destination": "geode-windows-6.0.0",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/geode-v6.1.0-win.zip",
+      "sha256": "12004e235b88a04c48b1c6d79c29e98225be97e01440194f4724e4ec8142bf1d",
+      "destination": "geode-windows-6.1.0",
       "platform": "windows",
       "kind": "zip"
     },
     "geode-mac": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.0.0/geode-v6.0.0-mac.zip",
-      "sha256": "69f97b2407c9f7de0f9f75ccb6ba88c792466c8ed4c25bbc55eab52505c49086",
-      "destination": "geode-macos-6.0.0",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/geode-v6.1.0-mac.zip",
+      "sha256": "e3a50087cec0cc29621a0e5c198e623b039f4d70f03b9aa043516a8a0f17d608",
+      "destination": "geode-macos-6.1.0",
       "platform": "mac",
       "kind": "zip"
     },
     "resources": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.0.0/resources.zip",
-      "sha256": "e0e43204e9782d8c045ae744df436ebd7c5e91e8703a692bed30af8baaff25c0",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/resources.zip",
+      "sha256": "698aef3de299f74cda8f1de14b7b06b604cf44546b37e668cf9ad795da290466",
       "destination": "geode-resources",
       "platform": "all",
       "kind": "zip"

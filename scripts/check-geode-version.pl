@@ -35,6 +35,6 @@ for my $string (split /\0/, $data) {
 die "Could not verify a unique embedded Geode version\n" unless keys(%versions) == 1;
 my ($version) = keys %versions;
 my ($major, $minor, $patch) = split /\./, $version;
-die "Geode $version is incompatible; OBS Jukebox requires Geode >=6.0.0 and <7.0.0\n"
-    unless $major == 6;
+die "Geode $version is incompatible; OBS Jukebox requires Geode >=6.1.0 and <7.0.0\n"
+    unless $major == 6 && $minor >= 1;
 print "$version\n";
