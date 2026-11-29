@@ -38,6 +38,7 @@ static std::string offsetLevel;
 static bool loadingOffset = false;
 static bool enabled = true;
 static bool pitchShiftReplacement = true;
+static bool pitchShiftGame = true;
 
 struct MusicVoice {
     Snapshot snapshot;
@@ -214,8 +215,19 @@ static std::vector<ObservedDsp>& dspScratch() {
     return scratch;
 }
 
+// With "Pitch shift the game" off, a shifter OBS follows keeps running with its wet output muted, so
+// the mod that owns it still decides its bypass, active state and pitch.
+static void setHeardInGame(FMOD::DSP* dsp) {
+    bool const heard = pitchShiftGame || !enabled;
+    float pre = 1.f, wet = 1.f, dry = 0.f;
+    if (dsp->getWetDryMix(&pre, &wet, &dry) != FMOD_OK) return;
+    bool const muted = pre == 1.f && wet == 0.f && dry == 1.f;
+    if (heard == muted) dsp->setWetDryMix(1.f, heard ? 1.f : 0.f, heard ? 0.f : 1.f);
+}
+
 // Reads the pitch shifters FMOD will process on `control`, from the input end (highest index) to
-// the output end (index 0). `below` stops the walk before a tap, so only later DSPs are read.
+// the output end (index 0), and mutes or restores them in game. `below` stops the walk before a
+// tap, so only later DSPs are read.
 static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<ObservedDsp>& out) {
     int total = 0;
     if (!control || control->getNumDSPs(&total) != FMOD_OK) return;
@@ -233,6 +245,7 @@ static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<Ob
             dsp->getParameterFloat(FMOD_DSP_PITCHSHIFT_FFTSIZE, &fft, nullptr, 0) != FMOD_OK)
             continue;
         out.push_back({int(type), pitch, fft, true, uint64_t(reinterpret_cast<uintptr_t>(dsp))});
+        setHeardInGame(dsp);
     }
 }
 
@@ -560,6 +573,7 @@ $on_mod(Loaded) {
     offset_setting::initialize();
     enabled = Mod::get()->getSettingValue<bool>("enabled");
     pitchShiftReplacement = Mod::get()->getSettingValue<bool>("pitch-shift-replacement");
+    pitchShiftGame = Mod::get()->getSettingValue<bool>("pitch-shift-game");
     audio_tap::enable(enabled);
     listenForSettingChanges<bool>("enabled", [](bool value) {
         enabled = value;
@@ -567,6 +581,9 @@ $on_mod(Loaded) {
     });
     listenForSettingChanges<bool>("pitch-shift-replacement", [](bool value) {
         pitchShiftReplacement = value;
+    });
+    listenForSettingChanges<bool>("pitch-shift-game", [](bool value) {
+        pitchShiftGame = value;
     });
     SettingChangedEventV3(Mod::get(), "offset")
         .listen([](std::shared_ptr<SettingV3> setting) {
