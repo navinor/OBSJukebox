@@ -322,9 +322,12 @@ static void sampleGroupStages() {
     state.stageCount = music.count;
     if (music.overflow) warnStageOverflow();
     observed.clear();
+    if (!engine->m_globalChannel) return;
     auto const tap = audio_tap::dspIndex();
-    if (!tap || !engine->m_globalChannel) return;
-    observeDsps(engine->m_globalChannel, muteInGame() ? INT_MAX : *tap, observed);
+    // Without the tap OBS has no SFX, so the group's shifters are only walked, which gives back the
+    // mix of any this mod muted.
+    observeDsps(engine->m_globalChannel, tap ? (muteInGame() ? INT_MAX : *tap) : 0, observed);
+    if (!tap) return;
     FMOD::ChannelGroup* parent = nullptr;
     if (engine->m_globalChannel->getParentGroup(&parent) == FMOD_OK &&
         parent != engine->m_globalChannel)
