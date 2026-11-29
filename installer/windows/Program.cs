@@ -249,11 +249,12 @@ static class Engine
 	}
 	internal static bool GeodeSupported(string version) => Regex.IsMatch(version, @"^6\.[1-9]\d*\.\d+$");
 	// Why an installed Geode can't take this build, or null when it can or none is installed.
-	internal static string? GeodeRefusal(string gd)
+	internal static string? GeodeRefusal(string gd, out string? version)
 	{
 		var loader = Path.Combine(gd, "Geode.dll");
+		version = null;
 		if (!File.Exists(loader)) return null;
-		var version = GeodeVersion(File.ReadAllBytes(loader));
+		version = GeodeVersion(File.ReadAllBytes(loader));
 		if (version == null) return "Cannot determine installed Geode version. Use the official Geode installer to update to 6.1.0, then retry.";
 		return GeodeSupported(version) ? null : "Geode " + version + " is installed. This build needs a stable Geode 6.1.0 or later 6.x on Geometry Dash 2.2091. Update, then retry.";
 	}
@@ -349,9 +350,7 @@ static class Engine
 			if (File.Exists(dest) && HashFile(dest) == Hash(data)) { log("Keep unchanged: " + dest); return; }
 			result.Add(new(dest, data, reason));
 		}
-		if (GeodeRefusal(o.GD) is string refusal) throw new IOException(refusal);
-		var loader = Path.Combine(o.GD, "Geode.dll");
-		var version = File.Exists(loader) ? GeodeVersion(File.ReadAllBytes(loader)) : null;
+		if (GeodeRefusal(o.GD, out var version) is string refusal) throw new IOException(refusal);
 		if (version == null)
 		{
 			if (File.Exists(Path.Combine(o.GD, "XInput1_4.dll"))) throw new IOException("An existing XInput1_4.dll belongs to another loader. Install Geode with its official installer before retrying; this setup will not overwrite an unknown loader.");
@@ -936,7 +935,7 @@ static class UpdateMode
 		() => Engine.Execute(o, s => Log(o, s)),
 		() => Engine.RestartApps([Path.Combine(o.GD, "GeometryDash.exe")], s => Log(o, s)),
 		() => Engine.InstalledVersion(o.GD),
-		() => Engine.GeodeRefusal(o.GD));
+		() => Engine.GeodeRefusal(o.GD, out _));
 
 	static void Log(Options o, string line)
 	{
