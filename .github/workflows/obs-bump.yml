@@ -1,0 +1,64 @@
+name: OBS bump
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Find a newer OBS minor release
+        id: release
+        run: |
+          version=$(gh api repos/obsproject/obs-studio/releases/latest --jq .tag_name)
+          current=$(jq -r '.assets["obs-windows"].url' scripts/dependencies.lock.json | cut -d / -f 8)
+          have=${current%.*}
+          minor=${version%.*}
+          branch=obs/v$minor
+          prs=$(gh pr list --head "$branch" --state all --json number --jq length)
+          if [ "$(printf '%s\n%s\n' "$have" "$minor" | sort -V | tail -n 1)" = "$have" ]; then
+            echo "OBS $current is on the latest minor (latest release $version)."
+          elif [ "$prs" != 0 ]; then
+            echo "A PR for $branch already exists."
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "current=$current" >> "$GITHUB_OUTPUT"
+            echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open the bump PR
+        if: steps.release.outputs.version
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          CURRENT: ${{ steps.release.outputs.current }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          python3 scripts/bump-lock.py "$CURRENT" "$VERSION" obs-windows obs-mac
+          sdk=$(jq -r '.sources["obs-sdk"][1]' scripts/dependencies.lock.json)
+          headers=$(git ls-remote --tags https://github.com/obsproject/obs-studio.git | sed -n "s|^$sdk\trefs/tags/\(.*\)^{}$|\1|p")
+          body="$RUNNER_TEMP/body.md"
+          cat > "$body" <<EOF
+          Updates the OBS version used in plugin CI from $CURRENT to [$VERSION](https://github.com/obsproject/obs-studio/releases/tag/$VERSION).
+
+          The plugin builds against the OBS $headers headers (\`obs-sdk\` in \`scripts/dependencies.lock.json\`). Players need OBS $headers or later to load the plugin.
+
+          Check the release notes for \`libobs\` and plugin changes, then review this PR’s CI results. Close the PR if CI can stay on the current version.
+          EOF
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --quiet -c "$BRANCH"
+          git add -A
+          git commit --quiet -m "build(deps): bump CI's OBS from $CURRENT to $VERSION"
+          git push --quiet --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --label dependencies --title "build(deps): bump CI's OBS from $CURRENT to $VERSION" --body-file "$body"
