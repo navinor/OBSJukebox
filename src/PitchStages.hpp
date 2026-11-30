@@ -61,8 +61,9 @@ inline StageList joined(StageList list, StageList const& after) {
 
 // The shifts OBS applies to its mix of the sound effects, taken from the first effect that has any
 // (`seen`). While the FFT sizes match they keep the instances in `kept`, so OBS's shifters run on
-// from one effect to the next. When the picked effect was not audible at the last sample the caller
-// uses freshStages: OBS's shifter holds its audio through silence and would replay that tail.
+// from one effect to the next. The caller keeps them only while some channel audible at the last
+// sample still plays; after a gap it uses freshStages, since OBS's shifter holds its audio through
+// silence and would replay that tail.
 inline StageList effectStages(StageList seen, StageList const& kept) {
     if (seen.count != kept.count) return seen;
     for (unsigned i = 0; i < seen.count; ++i)
