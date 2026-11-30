@@ -34,7 +34,9 @@ for my $string (split /\0/, $data) {
 }
 die "Could not verify a unique embedded Geode version\n" unless keys(%versions) == 1;
 my ($version) = keys %versions;
-my ($major, $minor, $patch) = split /\./, $version;
-die "Geode $version is incompatible; OBS Jukebox requires Geode >=6.1.0 and <7.0.0\n"
-    unless $major == 6 && $minor >= 1;
+my $target = '6.1.0';    # mod.json's "geode"; Geode loads the mod on that major at that minor or later
+my ($major, $minor) = split /\./, $version;
+my ($target_major, $target_minor) = split /\./, $target;
+die "Geode $version is incompatible; OBS Jukebox requires Geode >=$target and <" . ($target_major + 1) . ".0.0\n"
+    unless $major == $target_major && $minor >= $target_minor;
 print "$version\n";

@@ -247,7 +247,15 @@ static class Engine
 		}
 		return versions.Count == 1 ? versions.First() : null;
 	}
-	internal static bool GeodeSupported(string version) => Regex.IsMatch(version, @"^6\.[1-9]\d*\.\d+$");
+	// mod.json's "geode"; Geode loads the mod on that major at that minor or later.
+	internal const string TargetGeode = "6.1.0";
+	static readonly string[] Target = TargetGeode.Split('.');
+	internal static bool GeodeSupported(string version)
+	{
+		var match = Regex.Match(version, @"^(\d+)\.(0|[1-9]\d*)\.\d+$");
+		return match.Success && match.Groups[1].Value == Target[0] && int.TryParse(match.Groups[2].Value, out var minor) && minor >= int.Parse(Target[1]);
+	}
+	static readonly string NeededGeode = "a stable Geode " + Target[0] + ".x release (" + TargetGeode + " or later)";
 	// Why an installed Geode can't take this build, or null when it can or none is installed.
 	internal static string? GeodeRefusal(string gd, out string? version)
 	{
@@ -255,8 +263,8 @@ static class Engine
 		version = null;
 		if (!File.Exists(loader)) return null;
 		version = GeodeVersion(File.ReadAllBytes(loader));
-		if (version == null) return "Can't read the installed Geode version. Use the official Geode installer to install a stable 6.x release (6.1.0 or later), then retry.";
-		return GeodeSupported(version) ? null : "Geode " + version + " is installed. OBS Jukebox needs Geometry Dash 2.2091 and a stable Geode 6.x release (6.1.0 or later). Update Geode, then retry.";
+		if (version == null) return "Can't read the installed Geode version. Use the official Geode installer to install " + NeededGeode + ", then retry.";
+		return GeodeSupported(version) ? null : "Geode " + version + " is installed. OBS Jukebox needs Geometry Dash 2.2091 and " + NeededGeode + ". Update Geode, then retry.";
 	}
 	internal static (string Path, string? Version)? FindInstalledMod(string gd)
 	{
@@ -354,8 +362,8 @@ static class Engine
 		if (version == null)
 		{
 			if (File.Exists(Path.Combine(o.GD, "XInput1_4.dll"))) throw new IOException("An existing XInput1_4.dll belongs to another loader. Install Geode with its official installer before retrying; this setup will not overwrite an unknown loader.");
-			if (!payload.ContainsKey("geode/Geode.dll") || !payload.Keys.Any(k => k.StartsWith("geode/geode/resources/geode.loader/"))) throw new IOException("This setup has no complete Geode payload; install Geode 6.1.0 first.");
-			foreach (var file in payload.Where(p => p.Key.StartsWith("geode/"))) Add(Path.Combine(o.GD, file.Key[6..].Replace('/', Path.DirectorySeparatorChar)), file.Value, "Official Geode 6.1.0 install");
+			if (!payload.ContainsKey("geode/Geode.dll") || !payload.Keys.Any(k => k.StartsWith("geode/geode/resources/geode.loader/"))) throw new IOException("This setup has no complete Geode payload; install Geode " + TargetGeode + " first.");
+			foreach (var file in payload.Where(p => p.Key.StartsWith("geode/"))) Add(Path.Combine(o.GD, file.Key[6..].Replace('/', Path.DirectorySeparatorChar)), file.Value, "Official Geode " + TargetGeode + " install");
 		}
 		else log("Keep compatible Geode " + version);
 		var jukebox = FindJukebox(o.GD);
