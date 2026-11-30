@@ -114,7 +114,7 @@ def move_assets(lock, old, new, names):
 def apply_jukebox(root, new, release, sha):
     headers, license = release / "jukebox/jukebox", release / "LICENSE"
     # A link in the release could point at a runner file, which the PR would then publish.
-    for path in (headers.parent, headers, license, *headers.rglob("*")):
+    for path in (release / "mod.json", headers.parent, headers, license, *headers.rglob("*")):
         if path.is_symlink():
             raise SystemExit(f"The Jukebox release has a symbolic link: {path}")
     old = jukebox_version(root)
@@ -162,8 +162,8 @@ def jukebox(root):
         package = download(
             f"https://github.com/Fleeym/jukebox/releases/download/{tag}/fleym.nongd.geode"
         )
-        theirs = json.loads((release / "mod.json").read_text(encoding="utf-8"))
         apply_jukebox(root, version, release, hashlib.sha256(package).hexdigest())
+        theirs = json.loads((release / "mod.json").read_text(encoding="utf-8"))
     ours = json.loads((root / "mod.json").read_text(encoding="utf-8"))
     body = ""
     if theirs["geode"].removeprefix("v").split(".")[0] != ours["geode"].split(".")[0]:
