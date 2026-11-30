@@ -143,9 +143,10 @@ class BumpTests(unittest.TestCase):
                 (release / "jukebox/jukebox/secret.hpp").symlink_to(repo / "mod.json")
             except OSError:
                 self.skipTest("this system cannot create symbolic links")
+            status = git(repo, "status", "--porcelain")
             with self.assertRaises(SystemExit):
                 bump.apply_jukebox(repo, NEW, release, "ab" * 32)
-            self.assertEqual(git(repo, "status", "--porcelain"), b"")
+            self.assertEqual(git(repo, "status", "--porcelain"), status)
 
 
 if __name__ == "__main__":
