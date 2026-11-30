@@ -46,10 +46,23 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
     return list;
 }
 
+// `list` followed by `after`, as far as eight stages go.
+inline StageList joined(StageList list, StageList const& after) {
+    for (unsigned i = 0; i < after.count; ++i) {
+        if (list.count == list.stages.size()) {
+            list.overflow = true;
+            break;
+        }
+        list.stages[list.count++] = after.stages[i];
+    }
+    list.overflow |= after.overflow;
+    return list;
+}
+
 // The shifts OBS applies to its mix of the sound effects, taken from the first effect that has any
 // (`seen`). While the FFT sizes match they keep the instances in `kept`, so OBS's shifters run on
-// from one effect to the next. Once no shifted effect plays they end: OBS's shifter holds its audio
-// through silence and would replay that tail at the next hit.
+// from one effect to the next. The caller passes no `kept` once the effect they came from stops:
+// OBS's shifter holds its audio through silence and would replay that tail at the next hit.
 inline StageList effectStages(StageList seen, StageList const& kept) {
     if (seen.count != kept.count) return seen;
     for (unsigned i = 0; i < seen.count; ++i)

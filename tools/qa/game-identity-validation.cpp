@@ -326,5 +326,20 @@ int main() {
         effectStages(none, kept).count == 0,
         "OBS's SFX shifts end once no shifted effect plays, so no held tail replays"
     );
+    StageList channel, group;
+    channel.count = 1;
+    channel.stages[0] = {1.5f, 4096, 0, 21};
+    group.count = 1;
+    group.stages[0] = {.75f, 2048, 0, 22};
+    auto path = joined(channel, group);
+    check(
+        path.count == 2 && path.stages[0].instance == 21 && path.stages[1].instance == 22 &&
+            !path.overflow,
+        "an effect's channel shifts come before its group's"
+    );
+    StageList full;
+    full.count = 8;
+    path = joined(full, group);
+    check(path.count == 8 && path.overflow, "a joined path keeps eight stages and flags the rest");
     std::cout << checks << " game identity checks passed\n";
 }

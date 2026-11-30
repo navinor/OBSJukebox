@@ -257,11 +257,17 @@ static void setHeardInGame() {
         if (saved) muted[dsp] = *saved;
         else if (found != muted.end()) muted.erase(found);
     }
-    // A finished effect's shifter is never walked again; FMOD rejects its handle once released.
+    // A shifter no longer walked, such as a finished effect's that its owner keeps for reuse, gets
+    // its mix back once the game is shifted again. FMOD rejects a released one's handle.
     std::erase_if(muted, [&](auto const& entry) {
+        if (std::binary_search(walked.begin(), walked.end(), entry.first)) return false;
         WetDry now;
-        return !std::binary_search(walked.begin(), walked.end(), entry.first) &&
-            entry.first->getWetDryMix(&now.pre, &now.wet, &now.dry) == FMOD_ERR_INVALID_HANDLE;
+        auto const result = entry.first->getWetDryMix(&now.pre, &now.wet, &now.dry);
+        if (result == FMOD_ERR_INVALID_HANDLE) return true;
+        if (result != FMOD_OK || muteInGame()) return false;
+        std::optional saved = entry.second;
+        auto next = nextMix(false, now, saved);
+        return !next || entry.first->setWetDryMix(next->pre, next->wet, next->dry) == FMOD_OK;
     });
     walked.clear();
     followed.clear();
@@ -311,13 +317,21 @@ static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
 // The shifters other mods put on single sound effects and on GD's per-ID SFX groups, everywhere
 // under `group`: Mega Hack adds one to each control GD sets a pitch on. GD keeps its reverb group
 // inside the SFX group, so walking from there reaches every effect. Without `take` they are only
-// walked, and stay in game. `first` gets the shifts of the first audible channel, or group with one
-// audible in it, that has any.
+// walked, and stay in game.
+struct EffectPick {
+    // The first audible effect with shifts: its channel's, then each group's up to the SFX group.
+    StageList stages;
+    FMOD::Channel* channel = nullptr;
+    // Whether the channel picked last time is still audible.
+    bool lastAudible = false;
+};
+
 static void observeEffectShifts(
-    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, StageList& first, int depth = 0
+    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, FMOD::Channel* last,
+    EffectPick& pick, StageList const& above = {}, bool paused = false, int depth = 0
 ) {
     auto& observed = dspScratch();
-    auto shifts = [&](FMOD::ChannelControl* control, bool audible) {
+    auto shifts = [&](FMOD::ChannelControl* control) {
         observed.clear();
         observeDsps(control, take ? INT_MAX : 0, observed);
         std::erase_if(observed, [&](ObservedDsp const& dsp) {
@@ -325,26 +339,34 @@ static void observeEffectShifts(
         });
         auto stages = pitchStages(observed);
         follow(stages);
-        if (audible && !first.count) first = stages;
+        return stages;
     };
-    bool anyAudible = false;
+    auto path = above;
+    if (depth) {
+        bool groupPaused = false;
+        paused = paused || group->getPaused(&groupPaused) != FMOD_OK || groupPaused;
+        path = joined(shifts(group), above);
+    }
     int count = 0;
     if (group->getNumChannels(&count) == FMOD_OK)
         for (int i = 0; i < count; ++i) {
             FMOD::Channel* channel = nullptr;
-            bool playing = false, paused = true;
+            bool playing = false, channelPaused = true;
             if (group->getChannel(i, &channel) != FMOD_OK || !channel) continue;
-            bool const audible = channel->isPlaying(&playing) == FMOD_OK && playing &&
-                channel->getPaused(&paused) == FMOD_OK && !paused;
-            anyAudible |= audible;
-            shifts(channel, audible);
+            auto stages = shifts(channel);
+            if (paused || channel->isPlaying(&playing) != FMOD_OK || !playing ||
+                channel->getPaused(&channelPaused) != FMOD_OK || channelPaused)
+                continue;
+            pick.lastAudible |= channel == last;
+            if (pick.stages.count) continue;
+            pick.stages = joined(stages, path);
+            if (pick.stages.count) pick.channel = channel;
         }
-    if (depth) shifts(group, anyAudible);
     if (depth == 16 || group->getNumGroups(&count) != FMOD_OK) return;
     for (int i = 0; i < count; ++i) {
         FMOD::ChannelGroup* child = nullptr;
         if (group->getGroup(i, &child) == FMOD_OK && child)
-            observeEffectShifts(engine, child, take, first, depth + 1);
+            observeEffectShifts(engine, child, take, last, pick, path, paused, depth + 1);
     }
 }
 
@@ -361,6 +383,7 @@ static void warnStageOverflow() {
 // after the shifts it takes over from single effects.
 static void sampleGroupStages() {
     static StageList keptEffects;
+    static FMOD::Channel* keptChannel = nullptr;
     state.stages = {};
     state.stageCount = 0;
     state.effectsStages = {};
@@ -379,9 +402,11 @@ static void sampleGroupStages() {
     if (!engine->m_globalChannel) return;
     auto const tap = audio_tap::dspIndex();
     bool const take = tap && muteInGame();
-    StageList single;
-    observeEffectShifts(engine, engine->m_globalChannel, take, single);
-    keptEffects = take ? effectStages(single, keptEffects) : StageList{};
+    EffectPick pick;
+    observeEffectShifts(engine, engine->m_globalChannel, take, keptChannel, pick);
+    keptEffects = take ? effectStages(pick.stages, pick.lastAudible ? keptEffects : StageList{}) :
+                         StageList{};
+    keptChannel = take ? pick.channel : nullptr;
     observed.clear();
     for (unsigned i = 0; i < keptEffects.count; ++i) {
         auto const& stage = keptEffects.stages[i];
@@ -407,15 +432,19 @@ static void sampleGroupStages() {
     if (effects.overflow) warnStageOverflow();
 }
 
-static void publish(std::string const& status, bool playing) {
+static void sendState(std::string const& status, bool playing) {
     settings(state);
-    sampleGroupStages();
-    setHeardInGame();
     state.channelID = -1;
     state.timestamp = monotonicNowNs();
     state.status = status;
     state.playing = playing;
     bridge().publish(state);
+}
+
+static void publish(std::string const& status, bool playing) {
+    sampleGroupStages();
+    setHeardInGame();
+    sendState(status, playing);
 }
 
 static void applyObservedStages(Snapshot& out, MusicVoice const& voice) {
@@ -727,8 +756,8 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
         FMODAudioEngine::stopChannel(channel, loop, delay);
     }
 
-    // Mega Hack adds its shifter when GD sets the new effect's pitch. Publishing now mutes it in game
-    // within the effect's first mixer block and sends OBS its shifts before the next sample.
+    // Mega Hack adds its shifter when GD sets the new effect's pitch. Sampling now mutes it in game
+    // within the effect's first mixer block, and a changed shift reaches OBS before the next sample.
     int playEffectAdvanced(
         std::string path, float speed, float unknown, float volume, float pitch,
         bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
@@ -756,7 +785,19 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
             minInterval,
             sfxGroup
         );
-        if (audio_tap::dspIndex() && muteInGame()) publish(state.status, state.playing);
+        if (audio_tap::dspIndex() && muteInGame()) {
+            auto const before = state.effectsStages;
+            auto const count = state.effectsStageCount;
+            sampleGroupStages();
+            setHeardInGame();
+            auto same = [](PitchStage const& a, PitchStage const& b) {
+                return a.pitch == b.pitch && a.fft == b.fft && a.instance == b.instance;
+            };
+            // A burst of effects with one shift sends nothing more.
+            if (count != state.effectsStageCount ||
+                !std::equal(before.begin(), before.begin() + count, state.effectsStages.begin(), same))
+                sendState(state.status, state.playing);
+        }
         return id;
     }
 
