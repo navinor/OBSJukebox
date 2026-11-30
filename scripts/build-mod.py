@@ -19,8 +19,11 @@ MOD = json.loads((ROOT / "mod.json").read_text(encoding="utf-8"))["id"]
 PACKAGE = f"{MOD}.geode"
 
 
-def docker(image, mounts, script):
+def docker(image, mounts, script, outputs):
     volumes = [arg for host, guest in mounts for arg in ("-v", f"{host}:{guest}")]
+    # The image runs as root, and its tools fail as any other user, so on Linux its files would
+    # belong to root, some readable only by root. Give them to the owner of the checkout.
+    script += f' && chown -R "$(stat -c %u:%g /code)" {" ".join(outputs)}'
     command = ["docker", "run", "--rm", *volumes, "-w", "/code", image, "bash", "-c", script]
     subprocess.run(command, check=True)
 
@@ -36,7 +39,8 @@ def build(platform, dependencies, images):
     mounts = [(ROOT, "/code"), (dependencies / "bindings", "/bindings:ro"), (cache, "/cpm-cache")]
     presets = "--presets-file /docker/CMakePresets.json"
     configure = f"cmake --preset {preset} {presets} -B {out} -DOBS_JUKEBOX_QA=OFF {extra}"
-    docker(images[f"geode-{platform}"], mounts, f"{configure} && cmake --build {out}")
+    script = f"{configure} && cmake --build {out}"
+    docker(images[f"geode-{platform}"], mounts, script, [out, "/cpm-cache"])
     target = ROOT / "artifacts" / platform / PACKAGE
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / out / PACKAGE, target)
@@ -54,6 +58,7 @@ def merge(images):
         images["geode-windows"],
         [(ROOT, "/code")],
         f"geode package merge artifacts/geode/{PACKAGE} artifacts/macos/{PACKAGE}",
+        ["artifacts/geode"],
     )
     with zipfile.ZipFile(merged) as package:
         names = set(package.namelist())
