@@ -251,7 +251,10 @@ static class InstallerTests
 		byte[] Loader(params string[] versions) => Encoding.UTF8.GetBytes("MZ\0junk {\"id\":\"other\"}\0" + string.Concat(versions.Select(v => $$"""{"geode":"{{v}}","id":"geode.loader","version":"{{v}}"}""" + "\0\x90\xff\0")));
 		Check(Engine.GeodeVersion(Loader("6.0.0")) == "6.0.0" && Engine.GeodeVersion(Loader("6.0.0-beta.3")) == "6.0.0-beta.3", "the Geode loader version comes from its embedded metadata, so a beta isn't mistaken for 6.0.0");
 		Check(Engine.GeodeVersion(Loader()) == null && Engine.GeodeVersion(Loader("6.0.0", "5.11.2")) == null, "a loader with no or conflicting embedded versions is not trusted");
-		Check(new[] { "6.1.0", "6.1.4", "6.10.0" }.All(Engine.GeodeSupported) && !new[] { "6.0.0", "6.0.9", "6.1.0-beta.1", "5.11.2", "7.1.0", "16.1.0" }.Any(Engine.GeodeSupported), "only stable Geode 6.1.0 or a later 6.x is accepted, since Geode won't load a mod built for 6.1 on 6.0");
+		var geode = Engine.TargetGeode.Split('.').Select(int.Parse).ToArray();
+		var (major, minor) = (geode[0], geode[1]);
+		var older = minor > 0 ? new[] { $"{major}.{minor - 1}.0", $"{major}.{minor - 1}.9" } : [];
+		Check(new[] { Engine.TargetGeode, $"{major}.{minor}.4", $"{major}.{minor + 9}.0" }.All(Engine.GeodeSupported) && !older.Concat([$"{Engine.TargetGeode}-beta.1", $"{major}.0{minor}.0", $"{major - 1}.11.2", $"{major + 1}.{minor}.0", $"1{major}.{minor}.0"]).Any(Engine.GeodeSupported), $"only stable Geode {major}.{minor} or a later {major}.x is accepted, since Geode won't load a mod built for {major}.{minor} on an older minor");
 		var exe = Path.Combine(Path.GetTempPath(), "obs-jukebox-gd-" + Guid.NewGuid().ToString("N") + ".exe");
 		try
 		{
