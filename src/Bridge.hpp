@@ -27,8 +27,7 @@ struct Snapshot {
     std::array<PitchStage, 8> stages{}, effectsStages{};
     uint8_t stageCount = 0, effectsStageCount = 0;
 
-    // A stop must not predate the last mixer-dated sample. Keep its stages so OBS
-    // fades the voice through the same processing, even after the game's channel disappears.
+    // A stop must not predate the last mixer-dated sample.
     void markStopped(uint64_t now, unsigned newEpoch) {
         timestamp = std::max(timestamp, now);
         playing = false;

@@ -46,7 +46,6 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
     return list;
 }
 
-// `list` followed by `after`, as far as eight stages go.
 inline StageList joined(StageList list, StageList const& after) {
     for (unsigned i = 0; i < after.count; ++i) {
         if (list.count == list.stages.size()) {
@@ -59,11 +58,6 @@ inline StageList joined(StageList list, StageList const& after) {
     return list;
 }
 
-// The shifts OBS applies to its mix of the sound effects, taken from the first effect that has any
-// (`seen`). While the FFT sizes match they keep the instances in `kept`, so OBS's shifters run on
-// from one effect to the next. The caller keeps them only while some channel audible at the last
-// sample still plays; after a gap it uses freshStages, since OBS's shifter holds its audio through
-// silence and would replay that tail.
 inline StageList effectStages(StageList seen, StageList const& kept) {
     if (seen.count != kept.count) return seen;
     for (unsigned i = 0; i < seen.count; ++i)
@@ -73,31 +67,23 @@ inline StageList effectStages(StageList seen, StageList const& kept) {
     return seen;
 }
 
-// The stages a new effect starts with, under OBS ids no earlier effect had, so OBS starts its
-// shifters fresh even on a group shifter that outlived the last effect. `run`, from nextRun, goes
-// in the top 16 bits, above any address FMOD gives out.
 inline StageList freshStages(StageList stages, uint16_t run) {
     for (unsigned i = 0; i < stages.count; ++i)
         stages.stages[i].instance ^= uint64_t(run) << 48;
     return stages;
 }
 
-// The run after `run`, never 0, which would leave the ids unchanged.
 inline uint16_t nextRun(uint16_t run) {
     return run == UINT16_MAX ? 1 : uint16_t(run + 1);
 }
 
-// A DSP's setWetDryMix levels. FMOD's default is (1, 1, 0).
 struct WetDry {
     float pre = 1.f, wet = 1.f, dry = 0.f;
     bool operator==(WetDry const&) const = default;
 };
 
-// A shifter muted in game: its wet output off and its input passed through dry.
 inline constexpr WetDry mutedInGame{1.f, 0.f, 1.f};
 
-// The mix to give a shifter now, or nullopt to leave it. `saved` is the mix it had before this mod
-// muted it; a shifter whose mix its owner changed since is the owner's again.
 inline std::optional<WetDry> nextMix(bool mute, WetDry now, std::optional<WetDry>& saved) {
     bool const ours = saved && now == mutedInGame;
     if (mute) {

@@ -215,8 +215,6 @@ static std::vector<ObservedDsp>& dspScratch() {
     return scratch;
 }
 
-// Every pitch shifter on the controls sampled since the last publish, and the ones OBS follows. A
-// publish mutes or restores each in game, while the pointers are still the ones FMOD just gave.
 static std::vector<FMOD::DSP*>& walkedShifters() {
     static std::vector<FMOD::DSP*> walked;
     return walked;
@@ -232,8 +230,6 @@ static void follow(StageList const& list) {
         followedShifters().push_back(list.stages[i].instance);
 }
 
-// With pitch shift set to "Just OBS", muting the wet output leaves the shifter running, so the mod
-// that owns it still decides its bypass, active state and pitch, and OBS keeps following them.
 static bool muteInGame() {
     return enabled && pitchJustObs;
 }
@@ -257,8 +253,6 @@ static void setHeardInGame() {
         if (saved) muted[dsp] = *saved;
         else if (found != muted.end()) muted.erase(found);
     }
-    // A shifter no longer walked, such as a finished effect's that its owner keeps for reuse, gets
-    // its mix back once the game is shifted again. FMOD rejects a released one's handle.
     std::erase_if(muted, [&](auto const& entry) {
         if (std::binary_search(walked.begin(), walked.end(), entry.first)) return false;
         WetDry now;
@@ -273,8 +267,6 @@ static void setHeardInGame() {
     followed.clear();
 }
 
-// Reads the pitch shifters FMOD will process on `control`, from the input end (highest index) to
-// the output end (index 0). `below` leaves out DSPs before a tap; every shifter is still walked.
 static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<ObservedDsp>& out) {
     int total = 0;
     if (!control || control->getNumDSPs(&total) != FMOD_OK) return;
@@ -297,7 +289,6 @@ static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<Ob
     }
 }
 
-// Every group from `group` to the master, in signal order.
 static void observeGroupChain(FMOD::ChannelGroup* group, std::vector<ObservedDsp>& out) {
     for (int depth = 0; group && depth < 16; ++depth) {
         observeDsps(group, INT_MAX, out);
@@ -307,19 +298,13 @@ static void observeGroupChain(FMOD::ChannelGroup* group, std::vector<ObservedDsp
     }
 }
 
-// GD's own shifters, from SFX triggers set to shift pitch, are part of the level and stay in game.
 static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
     for (auto const& [id, dsp] : engine->m_channelIDToDSP)
         if (uint64_t(reinterpret_cast<uintptr_t>(dsp)) == instance) return true;
     return false;
 }
 
-// The shifters other mods put on single sound effects and on GD's per-ID SFX groups, everywhere
-// under `group`: Mega Hack adds one to each control GD sets a pitch on. GD keeps its reverb group
-// inside the SFX group, so walking from there reaches every effect. Without `take` they are only
-// walked, and stay in game.
 struct EffectPick {
-    // The first audible effect with shifts: its channel's, then each group's up to the SFX group.
     StageList stages;
     FMOD::Channel* channel = nullptr;
     std::vector<FMOD::Channel*> audible;
@@ -376,10 +361,6 @@ static void warnStageOverflow() {
     log::warn("more than 8 pitch shifters; OBS applies the first 8");
 }
 
-// The music group's stages and, for the SFX bus, the stages after the effects tap. Sampled on the
-// main thread only; the global packet carries them, so OBS applies them once to its own mix. With
-// the game's shifters muted the tap hears none of the group's, so OBS follows the whole SFX group,
-// after the shifts it takes over from single effects.
 static void sampleGroupStages() {
     static StageList keptEffects;
     static std::vector<FMOD::Channel*> heard;
@@ -404,8 +385,6 @@ static void sampleGroupStages() {
     bool const take = tap && muteInGame();
     EffectPick pick;
     observeEffectShifts(engine, engine->m_globalChannel, take, pick);
-    // OBS's shifters run on while any effect heard at the last sample still plays, since they then
-    // never went quiet; after a gap the next effect gets fresh ones.
     bool const playedBefore = std::any_of(pick.audible.begin(), pick.audible.end(), [](auto* c) {
         return std::find(heard.begin(), heard.end(), c) != heard.end();
     });
@@ -421,8 +400,6 @@ static void sampleGroupStages() {
             {int(FMOD_DSP_TYPE_PITCHSHIFT), stage.pitch, float(stage.fft), true, stage.instance}
         );
     }
-    // Without the tap OBS has no SFX, so the group's shifters are only walked, which gives back the
-    // mix of any this mod muted.
     observeDsps(engine->m_globalChannel, tap ? (take ? INT_MAX : *tap) : 0, observed);
     if (!tap) return;
     FMOD::ChannelGroup* parent = nullptr;
@@ -430,8 +407,6 @@ static void sampleGroupStages() {
         parent != engine->m_globalChannel)
         observeGroupChain(parent, observed);
     auto effects = pitchStages(observed);
-    // The kept shifts come first and may name an earlier effect's released shifter, whose address
-    // FMOD can reuse; the live ones were followed during the walk.
     for (unsigned i = keptEffects.count; i < effects.count; ++i)
         followedShifters().push_back(effects.stages[i].instance);
     state.effectsStages = effects.stages;
@@ -469,8 +444,6 @@ static void stopVoices() {
     voices.clear();
 }
 
-// Samples one live GD music channel into its voice and publishes it. A level layer (PlayLayer or
-// the editor) can replace the song with its OBS choice; with null, OBS plays GD's own file.
 static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJBaseGameLayer* play) {
     if (id < 0 || id >= SONG_LINK_MAX_CHANNELS) return false;
     auto channel = engine->getActiveMusicChannel(id);
@@ -763,8 +736,6 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
         FMODAudioEngine::stopChannel(channel, loop, delay);
     }
 
-    // Mega Hack adds its shifter when GD sets the new effect's pitch. Sampling now mutes it in game
-    // within the effect's first mixer block, and a changed shift reaches OBS before the next sample.
     int playEffectAdvanced(
         std::string path, float speed, float unknown, float volume, float pitch,
         bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
@@ -800,7 +771,6 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
             auto same = [](PitchStage const& a, PitchStage const& b) {
                 return a.pitch == b.pitch && a.fft == b.fft && a.instance == b.instance;
             };
-            // Only a change in OBS's effect stages sends; a fresh start always changes the ids.
             if (count != state.effectsStageCount ||
                 !std::equal(before.begin(), before.begin() + count, state.effectsStages.begin(), same))
                 sendState(state.status, state.playing);

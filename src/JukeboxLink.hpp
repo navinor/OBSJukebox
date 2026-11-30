@@ -24,7 +24,6 @@ struct MusicSource {
 
 using LevelSongs = std::vector<int>;
 LevelSongs snapshotSongs(GJGameLevel* level);
-// Picks the OBS file for a song.
 void fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source);
 Readiness prepare(GJGameLevel* level, bool retry = false);
 } // namespace separate_song::jukebox_link

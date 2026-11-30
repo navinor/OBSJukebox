@@ -1685,7 +1685,6 @@ static void senderTest() {
             .has_value(),
         "the sender's voice packet is one the plugin accepts"
     );
-    // The global packet carries music and effects stages.
     s.channelID = -1;
     s.stageCount = 2;
     s.stages[0] = {.75f, 1024, 0, 41};
