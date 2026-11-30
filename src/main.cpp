@@ -257,6 +257,12 @@ static void setHeardInGame() {
         if (saved) muted[dsp] = *saved;
         else if (found != muted.end()) muted.erase(found);
     }
+    // A finished effect's shifter is never walked again; FMOD rejects its handle once released.
+    std::erase_if(muted, [&](auto const& entry) {
+        WetDry now;
+        return !std::binary_search(walked.begin(), walked.end(), entry.first) &&
+            entry.first->getWetDryMix(&now.pre, &now.wet, &now.dry) == FMOD_ERR_INVALID_HANDLE;
+    });
     walked.clear();
     followed.clear();
 }
@@ -302,38 +308,43 @@ static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
     return false;
 }
 
-struct EffectShifts {
-    StageList first;
-    bool playing = false;
-};
-
-// The shifters other mods put on single sound effects, on every channel under `group`: Mega Hack
-// adds one to each channel GD sets a pitch on. GD keeps its reverb group inside the SFX group, so
-// walking from there reaches every effect. Without `take` they are only walked, and stay in game.
-static void observeEffectChannels(
-    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, EffectShifts& out, int depth = 0
+// The shifters other mods put on single sound effects and on GD's per-ID SFX groups, everywhere
+// under `group`: Mega Hack adds one to each control GD sets a pitch on. GD keeps its reverb group
+// inside the SFX group, so walking from there reaches every effect. Without `take` they are only
+// walked, and stay in game. `first` gets the shifts of the first audible channel, or group with one
+// audible in it, that has any.
+static void observeEffectShifts(
+    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, StageList& first, int depth = 0
 ) {
     auto& observed = dspScratch();
+    auto shifts = [&](FMOD::ChannelControl* control, bool audible) {
+        observed.clear();
+        observeDsps(control, take ? INT_MAX : 0, observed);
+        std::erase_if(observed, [&](ObservedDsp const& dsp) {
+            return ownedByGame(engine, dsp.instance);
+        });
+        auto stages = pitchStages(observed);
+        follow(stages);
+        if (audible && !first.count) first = stages;
+    };
+    bool anyAudible = false;
     int count = 0;
     if (group->getNumChannels(&count) == FMOD_OK)
         for (int i = 0; i < count; ++i) {
             FMOD::Channel* channel = nullptr;
+            bool playing = false, paused = true;
             if (group->getChannel(i, &channel) != FMOD_OK || !channel) continue;
-            out.playing = true;
-            observed.clear();
-            observeDsps(channel, take ? INT_MAX : 0, observed);
-            std::erase_if(observed, [&](ObservedDsp const& dsp) {
-                return ownedByGame(engine, dsp.instance);
-            });
-            auto stages = pitchStages(observed);
-            follow(stages);
-            if (!out.first.count) out.first = stages;
+            bool const audible = channel->isPlaying(&playing) == FMOD_OK && playing &&
+                channel->getPaused(&paused) == FMOD_OK && !paused;
+            anyAudible |= audible;
+            shifts(channel, audible);
         }
+    if (depth) shifts(group, anyAudible);
     if (depth == 16 || group->getNumGroups(&count) != FMOD_OK) return;
     for (int i = 0; i < count; ++i) {
         FMOD::ChannelGroup* child = nullptr;
         if (group->getGroup(i, &child) == FMOD_OK && child)
-            observeEffectChannels(engine, child, take, out, depth + 1);
+            observeEffectShifts(engine, child, take, first, depth + 1);
     }
 }
 
@@ -368,9 +379,9 @@ static void sampleGroupStages() {
     if (!engine->m_globalChannel) return;
     auto const tap = audio_tap::dspIndex();
     bool const take = tap && muteInGame();
-    EffectShifts single;
-    observeEffectChannels(engine, engine->m_globalChannel, take, single);
-    keptEffects = take ? effectStages(single.first, single.playing, keptEffects) : StageList{};
+    StageList single;
+    observeEffectShifts(engine, engine->m_globalChannel, take, single);
+    keptEffects = take ? effectStages(single, keptEffects) : StageList{};
     observed.clear();
     for (unsigned i = 0; i < keptEffects.count; ++i) {
         auto const& stage = keptEffects.stages[i];
@@ -387,7 +398,10 @@ static void sampleGroupStages() {
         parent != engine->m_globalChannel)
         observeGroupChain(parent, observed);
     auto effects = pitchStages(observed);
-    follow(effects);
+    // The kept shifts come first and may name an earlier effect's released shifter, whose address
+    // FMOD can reuse; the live ones were followed during the walk.
+    for (unsigned i = keptEffects.count; i < effects.count; ++i)
+        followedShifters().push_back(effects.stages[i].instance);
     state.effectsStages = effects.stages;
     state.effectsStageCount = effects.count;
     if (effects.overflow) warnStageOverflow();
@@ -713,8 +727,8 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
         FMODAudioEngine::stopChannel(channel, loop, delay);
     }
 
-    // GD sets a new effect's pitch, where Mega Hack adds its shifter, before it unpauses the channel,
-    // so muting here keeps the effect's start unshifted in game.
+    // Mega Hack adds its shifter when GD sets the new effect's pitch. Publishing now mutes it in game
+    // within the effect's first mixer block and sends OBS its shifts before the next sample.
     int playEffectAdvanced(
         std::string path, float speed, float unknown, float volume, float pitch,
         bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
@@ -742,11 +756,7 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
             minInterval,
             sfxGroup
         );
-        if (m_globalChannel && audio_tap::dspIndex() && muteInGame()) {
-            EffectShifts effects;
-            observeEffectChannels(this, m_globalChannel, true, effects);
-            setHeardInGame();
-        }
+        if (audio_tap::dspIndex() && muteInGame()) publish(state.status, state.playing);
         return id;
     }
 

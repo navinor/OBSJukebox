@@ -48,9 +48,9 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
 
 // The shifts OBS applies to its mix of the sound effects, taken from the first effect that has any
 // (`seen`). While the FFT sizes match they keep the instances in `kept`, so OBS's shifters run on
-// from one effect to the next. With no effect playing `kept` stays, so a shift's tail still sounds.
-inline StageList effectStages(StageList seen, bool playing, StageList const& kept) {
-    if (!seen.count) return playing ? StageList{} : kept;
+// from one effect to the next. Once no shifted effect plays they end: OBS's shifter holds its audio
+// through silence and would replay that tail at the next hit.
+inline StageList effectStages(StageList seen, StageList const& kept) {
     if (seen.count != kept.count) return seen;
     for (unsigned i = 0; i < seen.count; ++i)
         if (seen.stages[i].fft != kept.stages[i].fft) return seen;
