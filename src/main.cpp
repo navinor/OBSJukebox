@@ -404,9 +404,11 @@ static void sampleGroupStages() {
     bool const take = tap && muteInGame();
     EffectPick pick;
     observeEffectShifts(engine, engine->m_globalChannel, take, pick);
-    // OBS's shifters run on while the picked effect was already playing at the last sample, even
-    // if another effect was picked then; an effect that started since gets fresh ones.
-    bool const playedBefore = std::find(heard.begin(), heard.end(), pick.channel) != heard.end();
+    // OBS's shifters run on while any effect heard at the last sample still plays, since they then
+    // never went quiet; after a gap the next effect gets fresh ones.
+    bool const playedBefore = std::any_of(pick.audible.begin(), pick.audible.end(), [](auto* c) {
+        return std::find(heard.begin(), heard.end(), c) != heard.end();
+    });
     if (!take || !pick.stages.count) keptEffects = {};
     else if (playedBefore) keptEffects = effectStages(pick.stages, keptEffects);
     else keptEffects = freshStages(pick.stages, effectRun = nextRun(effectRun));
