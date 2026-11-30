@@ -46,6 +46,19 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
     return list;
 }
 
+// The shifts OBS applies to its mix of the sound effects, taken from the first effect that has any
+// (`seen`). While the FFT sizes match they keep the instances in `kept`, so OBS's shifters run on
+// from one effect to the next. With no effect playing `kept` stays, so a shift's tail still sounds.
+inline StageList effectStages(StageList seen, bool playing, StageList const& kept) {
+    if (!seen.count) return playing ? StageList{} : kept;
+    if (seen.count != kept.count) return seen;
+    for (unsigned i = 0; i < seen.count; ++i)
+        if (seen.stages[i].fft != kept.stages[i].fft) return seen;
+    for (unsigned i = 0; i < seen.count; ++i)
+        seen.stages[i].instance = kept.stages[i].instance;
+    return seen;
+}
+
 // A DSP's setWetDryMix levels. FMOD's default is (1, 1, 0).
 struct WetDry {
     float pre = 1.f, wet = 1.f, dry = 0.f;

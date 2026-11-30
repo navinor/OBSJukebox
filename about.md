@@ -18,7 +18,7 @@ This mod works only together with the OBS Jukebox plugin for OBS Studio, which a
 
 ## Speedhack and pitch shifting
 
-OBS follows speedhacks up to 16x. When another mod pitch shifts the game's audio with FMOD's pitch shifter, OBS applies the same shifters in the same order. A different OBS song follows them too; turn off **Pitch shift the OBS song** to keep it at its normal pitch.
+OBS follows speedhacks up to 16x. When another mod pitch shifts the game's audio with FMOD's pitch shifter, OBS applies the same shifters in the same order. A different OBS song follows them too. Set **Pitch shift applies to** to **Just OBS** to hear the game at its normal pitch while OBS stays shifted.
 
 ## Updates
 

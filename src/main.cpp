@@ -38,8 +38,7 @@ static PlayLayer* activePlayLayer = nullptr;
 static std::string offsetLevel;
 static bool loadingOffset = false;
 static bool enabled = true;
-static bool pitchShiftReplacement = true;
-static bool pitchShiftGame = true;
+static bool pitchJustObs = false;
 
 struct MusicVoice {
     Snapshot snapshot;
@@ -233,10 +232,10 @@ static void follow(StageList const& list) {
         followedShifters().push_back(list.stages[i].instance);
 }
 
-// With "Pitch shift the game" off, muting the wet output leaves the shifter running, so the mod that
-// owns it still decides its bypass, active state and pitch, and OBS keeps following them.
+// With pitch shift set to "Just OBS", muting the wet output leaves the shifter running, so the mod
+// that owns it still decides its bypass, active state and pitch, and OBS keeps following them.
 static bool muteInGame() {
-    return enabled && !pitchShiftGame;
+    return enabled && pitchJustObs;
 }
 
 static void setHeardInGame() {
@@ -296,6 +295,48 @@ static void observeGroupChain(FMOD::ChannelGroup* group, std::vector<ObservedDsp
     }
 }
 
+// GD's own shifters, from SFX triggers set to shift pitch, are part of the level and stay in game.
+static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
+    for (auto const& [id, dsp] : engine->m_channelIDToDSP)
+        if (uint64_t(reinterpret_cast<uintptr_t>(dsp)) == instance) return true;
+    return false;
+}
+
+struct EffectShifts {
+    StageList first;
+    bool playing = false;
+};
+
+// The shifters other mods put on single sound effects, on every channel under `group`: Mega Hack
+// adds one to each channel GD sets a pitch on. GD keeps its reverb group inside the SFX group, so
+// walking from there reaches every effect. Without `take` they are only walked, and stay in game.
+static void observeEffectChannels(
+    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, EffectShifts& out, int depth = 0
+) {
+    auto& observed = dspScratch();
+    int count = 0;
+    if (group->getNumChannels(&count) == FMOD_OK)
+        for (int i = 0; i < count; ++i) {
+            FMOD::Channel* channel = nullptr;
+            if (group->getChannel(i, &channel) != FMOD_OK || !channel) continue;
+            out.playing = true;
+            observed.clear();
+            observeDsps(channel, take ? INT_MAX : 0, observed);
+            std::erase_if(observed, [&](ObservedDsp const& dsp) {
+                return ownedByGame(engine, dsp.instance);
+            });
+            auto stages = pitchStages(observed);
+            follow(stages);
+            if (!out.first.count) out.first = stages;
+        }
+    if (depth == 16 || group->getNumGroups(&count) != FMOD_OK) return;
+    for (int i = 0; i < count; ++i) {
+        FMOD::ChannelGroup* child = nullptr;
+        if (group->getGroup(i, &child) == FMOD_OK && child)
+            observeEffectChannels(engine, child, take, out, depth + 1);
+    }
+}
+
 static void warnStageOverflow() {
     static bool logged = false;
     if (logged) return;
@@ -305,8 +346,10 @@ static void warnStageOverflow() {
 
 // The music group's stages and, for the SFX bus, the stages after the effects tap. Sampled on the
 // main thread only; the global packet carries them, so OBS applies them once to its own mix. With
-// the game's shifters muted the tap hears none of the group's, so OBS follows the whole SFX group.
+// the game's shifters muted the tap hears none of the group's, so OBS follows the whole SFX group,
+// after the shifts it takes over from single effects.
 static void sampleGroupStages() {
+    static StageList keptEffects;
     state.stages = {};
     state.stageCount = 0;
     state.effectsStages = {};
@@ -324,9 +367,20 @@ static void sampleGroupStages() {
     observed.clear();
     if (!engine->m_globalChannel) return;
     auto const tap = audio_tap::dspIndex();
+    bool const take = tap && muteInGame();
+    EffectShifts single;
+    observeEffectChannels(engine, engine->m_globalChannel, take, single);
+    keptEffects = take ? effectStages(single.first, single.playing, keptEffects) : StageList{};
+    observed.clear();
+    for (unsigned i = 0; i < keptEffects.count; ++i) {
+        auto const& stage = keptEffects.stages[i];
+        observed.push_back(
+            {int(FMOD_DSP_TYPE_PITCHSHIFT), stage.pitch, float(stage.fft), true, stage.instance}
+        );
+    }
     // Without the tap OBS has no SFX, so the group's shifters are only walked, which gives back the
     // mix of any this mod muted.
-    observeDsps(engine->m_globalChannel, tap ? (muteInGame() ? INT_MAX : *tap) : 0, observed);
+    observeDsps(engine->m_globalChannel, tap ? (take ? INT_MAX : *tap) : 0, observed);
     if (!tap) return;
     FMOD::ChannelGroup* parent = nullptr;
     if (engine->m_globalChannel->getParentGroup(&parent) == FMOD_OK &&
@@ -350,16 +404,7 @@ static void publish(std::string const& status, bool playing) {
     bridge().publish(state);
 }
 
-// A replacement song plays the OBS file, not the game's, so it follows the game's shifters only
-// when the setting says so.
-static void applyObservedStages(Snapshot& out, MusicVoice const& voice, bool replaced) {
-    if (replaced && !pitchShiftReplacement) {
-        out.groupExcluded = true;
-        out.stageCount = 0;
-        out.stages = {};
-        return;
-    }
-    out.groupExcluded = false;
+static void applyObservedStages(Snapshot& out, MusicVoice const& voice) {
     out.stages = voice.observedStages.stages;
     out.stageCount = voice.observedStages.count;
 }
@@ -477,15 +522,13 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     out.status = out.playing ? "Playing" : "Paused";
     out.level = state.level;
     out.attempt = state.attempt;
-    bool replaced = false;
-    if (play)
-        replaced = jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
+    if (play) jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
     else {
         if (newVoice || out.path.empty())
             out.path = CCFileUtils::get()->fullPathForFilename(music.m_filePath.c_str(), false);
         out.song = "GD music";
     }
-    applyObservedStages(out, voice, replaced);
+    applyObservedStages(out, voice);
     if (previousPath != out.path && !newVoice) out.epoch = ++nextEpoch;
     if (id == 0 || state.song.empty()) state.song = out.song;
     bridge().publish(out);
@@ -557,9 +600,8 @@ static void sampleMusic(PlayLayer* play) {
                 out.fadeCount = count;
             }
             settings(out);
-            bool const replaced =
-                jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
-            applyObservedStages(out, voice, replaced);
+            jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
+            applyObservedStages(out, voice);
             if (id == 0 || state.song.empty()) state.song = out.song;
             bridge().publish(out);
             ++it;
@@ -617,18 +659,14 @@ static void sampleMusicOutsideLevels() {
 $on_mod(Loaded) {
     offset_setting::initialize();
     enabled = Mod::get()->getSettingValue<bool>("enabled");
-    pitchShiftReplacement = Mod::get()->getSettingValue<bool>("pitch-shift-replacement");
-    pitchShiftGame = Mod::get()->getSettingValue<bool>("pitch-shift-game");
+    pitchJustObs = Mod::get()->getSettingValue<std::string>("pitch-shift") == "Just OBS";
     audio_tap::enable(enabled);
     listenForSettingChanges<bool>("enabled", [](bool value) {
         enabled = value;
         audio_tap::enable(value);
     });
-    listenForSettingChanges<bool>("pitch-shift-replacement", [](bool value) {
-        pitchShiftReplacement = value;
-    });
-    listenForSettingChanges<bool>("pitch-shift-game", [](bool value) {
-        pitchShiftGame = value;
+    listenForSettingChanges<std::string>("pitch-shift", [](std::string value) {
+        pitchJustObs = value == "Just OBS";
     });
     SettingChangedEventV3(Mod::get(), "offset")
         .listen([](std::shared_ptr<SettingV3> setting) {
@@ -673,6 +711,43 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
         for (auto& [id, voice] : voices)
             if (voice.channel == channel) cancelVoice(id);
         FMODAudioEngine::stopChannel(channel, loop, delay);
+    }
+
+    // GD sets a new effect's pitch, where Mega Hack adds its shifter, before it unpauses the channel,
+    // so muting here keeps the effect's start unshifted in game.
+    int playEffectAdvanced(
+        std::string path, float speed, float unknown, float volume, float pitch,
+        bool fastFourierTransform, bool reverb, int startMillis, int endMillis, int fadeIn,
+        int fadeOut, bool loopEnabled, int effectID, bool override, bool noPreload, int channelID,
+        int uniqueID, float minInterval, int sfxGroup
+    ) {
+        auto id = FMODAudioEngine::playEffectAdvanced(
+            path,
+            speed,
+            unknown,
+            volume,
+            pitch,
+            fastFourierTransform,
+            reverb,
+            startMillis,
+            endMillis,
+            fadeIn,
+            fadeOut,
+            loopEnabled,
+            effectID,
+            override,
+            noPreload,
+            channelID,
+            uniqueID,
+            minInterval,
+            sfxGroup
+        );
+        if (m_globalChannel && audio_tap::dspIndex() && muteInGame()) {
+            EffectShifts effects;
+            observeEffectChannels(this, m_globalChannel, true, effects);
+            setHeardInGame();
+        }
+        return id;
     }
 
     void setMusicTimeMS(unsigned time, bool dontWait, int id) {

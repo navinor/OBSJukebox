@@ -37,7 +37,7 @@ The OBS plugin also checks github.com each time OBS starts. When the latest rele
 
 ## Speedhack and pitch shifting
 
-When another mod pitch shifts the game's audio with FMOD's pitch shifter, OBS applies the same shifters in the same order: on each music channel, on the music group and on sound effects. A replacement OBS song follows them too. To keep it at its normal pitch, turn off **Pitch shift the OBS song** in the mod's settings.
+When another mod pitch shifts the game's audio with FMOD's pitch shifter, OBS applies the same shifters in the same order: on each music channel, on the music group and on sound effects. A replacement OBS song follows them too. To hear the game at its normal pitch while OBS stays shifted, set **Pitch shift applies to** to **Just OBS** in the mod's settings.
 
 This mod utilizes [Stephan M. Bernsee's smbPitchShift algorithm](https://blogs.zynaptiq.com/bernsee/download/), the [same algorithm used by FMOD](https://www.fmod.com/docs/2.04/api/effects-reference.html#pitch-shifter), the audio middleware used in Geometry Dash, to ensure maximum parity.
 

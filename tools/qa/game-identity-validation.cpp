@@ -294,5 +294,41 @@ int main() {
         nextMix(true, custom, saved) == mutedInGame && saved == custom,
         "a shifter the owner unmuted is muted again, with the owner's new mix saved"
     );
+    StageList kept, seen, none;
+    kept.count = 1;
+    kept.stages[0] = {1.5f, 4096, 0, 7};
+    seen.count = 1;
+    seen.stages[0] = {.75f, 4096, 0, 9};
+    auto shifts = effectStages(seen, true, none);
+    check(
+        shifts.count == 1 && shifts.stages[0].instance == 9,
+        "the first shifted effect sets OBS's SFX shifts"
+    );
+    shifts = effectStages(seen, true, kept);
+    check(
+        shifts.count == 1 && shifts.stages[0].instance == 7 && shifts.stages[0].pitch == .75f,
+        "a new effect's shifts keep OBS's running shifter and take the new pitch"
+    );
+    seen.stages[0].fft = 2048;
+    shifts = effectStages(seen, true, kept);
+    check(
+        shifts.stages[0].instance == 9 && shifts.stages[0].fft == 2048,
+        "a new FFT size starts a new shifter"
+    );
+    seen.count = 2;
+    seen.stages[0].fft = 4096;
+    shifts = effectStages(seen, true, kept);
+    check(
+        shifts.count == 2 && shifts.stages[0].instance == 9,
+        "a different number of shifts replaces the kept ones"
+    );
+    shifts = effectStages(none, false, kept);
+    check(
+        shifts.count == 1 && shifts.stages[0].instance == 7,
+        "OBS keeps the shifts while no effect plays"
+    );
+    check(
+        effectStages(none, true, kept).count == 0, "an effect without shifts clears OBS's SFX shifts"
+    );
     std::cout << checks << " game identity checks passed\n";
 }

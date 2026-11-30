@@ -740,10 +740,10 @@ LevelSongs snapshotSongs(GJGameLevel* level) {
     return levelSongIDs(id, level->m_songIDs);
 }
 
-bool fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source) {
+void fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source) {
     state.path.clear();
     state.song.clear();
-    if (!songs) return false;
+    if (!songs) return;
     // GD's own file, by full path: GD keeps built-in songs as names relative to its resources.
     auto gameSong = [&] {
         state.song = "In-game song";
@@ -752,9 +752,9 @@ bool fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source) {
     };
     if (!cellLayoutMatches()) {
         gameSong();
-        return false;
+        return;
     }
-    if (source.path.empty()) return false;
+    if (source.path.empty()) return;
     std::vector<MusicCandidate> candidates;
     for (auto const* ids : {songs, &source.extraIDs})
         for (int id : *ids)
@@ -763,17 +763,16 @@ bool fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source) {
     auto matched = songForPath(gamePath, candidates);
     if (!matched) {
         gameSong();
-        return false;
+        return;
     }
     auto const& cached = forPlayback(*matched);
     if (!cached.obs || !cached.obsReady) {
         gameSong();
-        return false;
+        return;
     }
     state.song = cached.obs->name;
     state.path = cached.obs->path;
     state.offset += (cached.obs->offset - cached.game.offset) / 1000.0;
-    return normalizedMusicPath(cached.obs->path) != gamePath;
 }
 
 void initialize() {
