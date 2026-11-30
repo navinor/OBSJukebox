@@ -43,9 +43,7 @@ class BumpTests(unittest.TestCase):
         sha = "ab" * 32
         with tempfile.TemporaryDirectory() as directory:
             repo, release = copy_of_head(directory), Path(directory, "release")
-            old = re.search(r"set\(JUKEBOX_VERSION (\S+)\)", (repo / "CMakeLists.txt").read_text())[
-                1
-            ]
+            old = bump.jukebox_version(repo)
             (release / "jukebox/jukebox/nong").mkdir(parents=True)
             (release / "jukebox/jukebox/nong/nong.hpp").write_text(f"// {NEW}\n")
             (release / "jukebox/jukebox/nong/nong.cpp").write_text("// source\n")
@@ -132,6 +130,22 @@ class BumpTests(unittest.TestCase):
             bump.bindings_commit(loader, sdk, lambda short: short + "1" * 33)
         with self.assertRaises(SystemExit):
             bump.bindings_commit(loader, sdk, lambda short: None)
+        # Adjacent fields share a separator, so the second must still be found.
+        adjacent = b"MZ\x00ed25519\x00c6ebc08\x00"
+        self.assertEqual(bump.bindings_commit(adjacent, sdk, known.get), known["c6ebc08"])
+
+    def test_jukebox_refuses_a_release_with_a_symbolic_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, release = copy_of_head(directory), Path(directory, "release")
+            (release / "jukebox/jukebox").mkdir(parents=True)
+            (release / "LICENSE").write_text("license\n")
+            try:
+                (release / "jukebox/jukebox/secret.hpp").symlink_to(repo / "mod.json")
+            except OSError:
+                self.skipTest("this system cannot create symbolic links")
+            with self.assertRaises(SystemExit):
+                bump.apply_jukebox(repo, NEW, release, "ab" * 32)
+            self.assertEqual(git(repo, "status", "--porcelain"), b"")
 
 
 if __name__ == "__main__":

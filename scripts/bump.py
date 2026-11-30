@@ -46,15 +46,32 @@ def key(version):
 
 
 def pr_exists(branch):
+    # A fork's PR can share the branch name, so only PRs from this repository count.
+    owned = "map(select(.isCrossRepository | not)) | length"
     count = run(
-        "gh", "pr", "list", "--head", branch, "--state", "all", "--json", "number", "--jq", "length"
+        "gh",
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--json",
+        "isCrossRepository",
+        "--jq",
+        owned,
     )
     return count != "0"
 
 
 def download(url):
-    with urllib.request.urlopen(url) as response:
+    with urllib.request.urlopen(url, timeout=60) as response:
         return response.read()
+
+
+def jukebox_version(root):
+    cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+    return re.search(r"set\(JUKEBOX_VERSION (\S+)\)", cmake)[1]
 
 
 def read_lock(root):
@@ -81,7 +98,6 @@ def replace_pins(root, pins):
 
 
 def move_assets(lock, old, new, names):
-    """Points lock assets at another version, records their SHA-256 and returns their bytes."""
     data = {}
     for name in names:
         asset = lock["assets"][name]
@@ -96,9 +112,12 @@ def move_assets(lock, old, new, names):
 
 
 def apply_jukebox(root, new, release, sha):
-    old = re.search(
-        r"set\(JUKEBOX_VERSION (\S+)\)", (root / "CMakeLists.txt").read_text(encoding="utf-8")
-    )[1]
+    headers, license = release / "jukebox/jukebox", release / "LICENSE"
+    # A link in the release could point at a runner file, which the PR would then publish.
+    for path in (headers, license, *headers.rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"The Jukebox release has a symbolic link: {path}")
+    old = jukebox_version(root)
     lock = read_lock(root)
     jukebox = lock["assets"]["jukebox"]
     replace_pins(
@@ -115,17 +134,13 @@ def apply_jukebox(root, new, release, sha):
     write_lock(root, lock)
     shutil.rmtree(root / f"vendor/jukebox-{old}")
     vendored = root / f"vendor/jukebox-{new}"
-    shutil.copytree(
-        release / "jukebox/jukebox", vendored / "jukebox", ignore=shutil.ignore_patterns("*.cpp")
-    )
-    shutil.copy2(release / "LICENSE", vendored / "LICENSE")
+    shutil.copytree(headers, vendored / "jukebox", ignore=shutil.ignore_patterns("*.cpp"))
+    shutil.copy2(license, vendored / "LICENSE")
 
 
 def jukebox(root):
     tag, version = latest("Fleeym/jukebox")
-    current = re.search(
-        r"set\(JUKEBOX_VERSION (\S+)\)", (root / "CMakeLists.txt").read_text(encoding="utf-8")
-    )[1]
+    current = jukebox_version(root)
     branch = f"jukebox/v{version}"
     if key(version) <= key(current):
         return print(f"Jukebox {current} is current (latest release {tag}).")
@@ -171,7 +186,8 @@ def jukebox(root):
 def bindings_commit(loader, sdk, resolve):
     """The loader embeds its own and its bindings' short commits; bindings is the one that
     resolves there."""
-    shorts = {m.decode() for m in re.findall(rb"\x00([0-9a-f]{7})\x00", loader)} - {sdk[:7]}
+    fields = re.findall(rb"(?<=\x00)[0-9a-f]{7}(?=\x00)", loader)
+    shorts = {field.decode() for field in fields} - {sdk[:7]}
     found = [full for full in map(resolve, sorted(shorts)) if full]
     if len(found) != 1:
         raise SystemExit(f"Expected one bindings commit in Geode.dll, found {found}")
@@ -181,29 +197,32 @@ def bindings_commit(loader, sdk, resolve):
 def resolve_bindings(short):
     try:
         return run("gh", "api", f"repos/geode-sdk/bindings/commits/{short}", "--jq", ".sha")
-    except subprocess.CalledProcessError:
-        return None
+    except subprocess.CalledProcessError as error:
+        if "No commit found" in error.stdout + error.stderr:
+            return None
+        raise
 
 
 def image_digest(tag):
-    """The index digest of a Geode image, or None while geode-docker has not published it."""
+    """The digest of a Geode image, or None while geode-docker has not published it."""
     scope = "repository:geode-sdk/geode:pull"
     token = json.loads(download(f"https://ghcr.io/token?scope={scope}"))["token"]
+    accept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
     request = urllib.request.Request(
         f"https://ghcr.io/v2/geode-sdk/geode/manifests/{tag}",
         method="HEAD",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.oci.image.index.v1+json",
-        },
+        headers={"Authorization": f"Bearer {token}", "Accept": accept},
     )
     try:
-        with urllib.request.urlopen(request) as response:
-            return response.headers["Docker-Content-Digest"]
+        with urllib.request.urlopen(request, timeout=60) as response:
+            digest = response.headers["Docker-Content-Digest"]
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
         raise
+    if not digest:
+        raise SystemExit(f"ghcr.io sent no digest for {tag}")
+    return digest
 
 
 def apply_geode(root, new, sdk, bindings, digests):
@@ -229,14 +248,6 @@ def geode(root):
     if not all(digests.values()):
         return print(f"Geode {version} has no Docker images yet; the next run tries again.")
     sdk = run("gh", "api", f"repos/geode-sdk/geode/commits/{tag}", "--jq", ".sha")
-    lock = read_lock(root)
-    loaders = move_assets(lock, current, version, ["geode-win", "geode-mac", "resources"])
-    write_lock(root, lock)
-    with zipfile.ZipFile(io.BytesIO(loaders["geode-win"])) as package:
-        bindings = bindings_commit(package.read("Geode.dll"), sdk, resolve_bindings)
-    apply_geode(root, version, sdk, bindings, digests)
-
-    ours = json.loads((root / "mod.json").read_text(encoding="utf-8"))["gd"]
     cmake = base64.b64decode(
         run(
             "gh",
@@ -247,6 +258,14 @@ def geode(root):
         )
     ).decode()
     theirs = {p: re.search(rf"^# {p}:\s*(\S+)", cmake, re.M)[1] for p in ("win", "mac")}
+    lock = read_lock(root)
+    loaders = move_assets(lock, current, version, ["geode-win", "geode-mac", "resources"])
+    with zipfile.ZipFile(io.BytesIO(loaders["geode-win"])) as package:
+        bindings = bindings_commit(package.read("Geode.dll"), sdk, resolve_bindings)
+    write_lock(root, lock)
+    apply_geode(root, version, sdk, bindings, digests)
+
+    ours = json.loads((root / "mod.json").read_text(encoding="utf-8"))["gd"]
     body = ""
     if version.split(".")[0] != current.split(".")[0]:
         body += (
@@ -284,17 +303,21 @@ def obs(root):
         return print(f"OBS {current} is on the latest minor (latest release {tag}).")
     if pr_exists(branch):
         return print(f"A PR for {branch} already exists.")
-    move_assets(lock, current, version, ["obs-windows", "obs-mac"])
-    write_lock(root, lock)
     sdk = lock["sources"]["obs-sdk"][1]
     tags = run("git", "ls-remote", "--tags", "https://github.com/obsproject/obs-studio.git")
-    headers = re.search(rf"^{sdk}\trefs/tags/(\S+)\^{{}}$", tags, re.M)[1]
+    match = re.search(rf"^{sdk}\trefs/tags/(\S+)\^{{}}$", tags, re.M)
+    if not match:
+        raise SystemExit(f"No OBS release tag points at the obs-sdk pin {sdk}")
+    headers = match[1]
+    move_assets(lock, current, version, ["obs-windows", "obs-mac"])
+    write_lock(root, lock)
     body = (
         f"Updates the OBS version used in plugin CI from {current} to"
         f" [{version}](https://github.com/obsproject/obs-studio/releases/tag/{tag}).\n\n"
-        f"The plugin builds against the OBS {headers} headers (`obs-sdk` in"
-        f" `scripts/dependencies.lock.json`). Players need OBS {headers} or later to load the"
-        " plugin.\n\n"
+        f"The Windows and macOS plugins build against the OBS {headers} headers (`obs-sdk` in"
+        f" `scripts/dependencies.lock.json`), so those players need OBS"
+        f" {'.'.join(headers.split('.')[:2])} or later. The Linux plugin builds against Ubuntu’s"
+        " `libobs`.\n\n"
         "Check the release notes for `libobs` and plugin changes, then review this PR’s CI"
         " results. Close the PR if CI can stay on the current version.\n"
     )
