@@ -178,7 +178,7 @@ def jukebox(root):
         f"| | Jukebox {version} | OBS Jukebox |\n|---|---|---|\n"
         f"| Geode | {theirs['geode']} | {ours['geode']} |\n"
         f"| GD (Windows) | {theirs['gd']['win']} | {ours['gd']['win']} |\n"
-        f"| GD (macOS) | {theirs['gd']['mac']} | {ours['gd']['mac']} |\n\n"
+        f"| GD (macOS) | {theirs['gd'].get('mac', 'none')} | {ours['gd']['mac']} |\n\n"
         "This PR updates all Jukebox version and SHA-256 pins and replaces the vendored headers."
         " Review the changes and test in game before merging.\n"
     )
