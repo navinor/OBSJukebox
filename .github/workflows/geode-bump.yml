@@ -1,0 +1,96 @@
+name: Geode bump
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Find a newer Geode release
+        id: release
+        run: |
+          tag=$(gh api repos/geode-sdk/geode/releases/latest --jq .tag_name)
+          version=${tag#v}
+          current=$(jq -r '.geode' mod.json)
+          branch=geode/v$version
+          prs=$(gh pr list --head "$branch" --state all --json number --jq length)
+          if [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)" = "$current" ]; then
+            echo "Geode $current is current (latest release $tag)."
+          elif [ "$prs" != 0 ]; then
+            echo "A PR for $branch already exists."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "current=$current" >> "$GITHUB_OUTPUT"
+            echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open the bump PR
+        if: steps.release.outputs.tag
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          CURRENT: ${{ steps.release.outputs.current }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          sdk=$(gh api "repos/geode-sdk/geode/commits/$TAG" --jq .sha)
+          gh release download "$TAG" -R geode-sdk/geode -p "geode-$TAG-win.zip" -D "$RUNNER_TEMP"
+          unzip -q -o "$RUNNER_TEMP/geode-$TAG-win.zip" Geode.dll -d "$RUNNER_TEMP"
+          # The loader embeds its own and its bindings' short commits; bindings is the one that resolves there.
+          bindings=$(grep -aoP '\x00\K[0-9a-f]{7}(?=\x00)' "$RUNNER_TEMP/Geode.dll" | grep -v "^${sdk:0:7}$" | sort -u |
+            while read -r short; do
+              if sha=$(gh api "repos/geode-sdk/bindings/commits/$short" --jq .sha 2> /dev/null); then echo "$sha"; fi
+            done)
+          if [ "$(echo "$bindings" | grep -c .)" != 1 ]; then
+            echo "Expected one bindings commit in Geode.dll, found: $bindings"
+            exit 1
+          fi
+          python3 scripts/bump-lock.py "$CURRENT" "$VERSION" geode-win geode-mac resources
+          python3 scripts/bump-geode.py "$VERSION" "$sdk" "$bindings"
+
+          body="$RUNNER_TEMP/body.md"
+          : > "$body"
+          if [ "${VERSION%%.*}" != "${CURRENT%%.*}" ]; then
+            printf '> [!WARNING]\n> Geode %s starts a new major version. Port the mod and installers before merging.\n\n' "$VERSION" >> "$body"
+          fi
+          gd=$(gh api "repos/geode-sdk/geode/contents/CMakeLists.txt?ref=$TAG" --jq .content | base64 -d)
+          theirs_win=$(echo "$gd" | sed -n 's/^# win: *//p')
+          theirs_mac=$(echo "$gd" | sed -n 's/^# mac: *//p')
+          ours_win=$(jq -r '.gd.win' mod.json)
+          ours_mac=$(jq -r '.gd.mac' mod.json)
+          if [ "$theirs_win" != "$ours_win" ] || [ "$theirs_mac" != "$ours_mac" ]; then
+            printf '> [!WARNING]\n> Geode %s targets a different Geometry Dash version. Update `gd` in `mod.json` and the setup’s GD check before merging.\n\n' "$VERSION" >> "$body"
+          fi
+          cat >> "$body" <<EOF
+          Updates Geode from $CURRENT to [$TAG](https://github.com/geode-sdk/geode/releases/tag/$TAG).
+
+          | | Geode $VERSION | OBS Jukebox |
+          |---|---|---|
+          | GD (Windows) | $theirs_win | $ours_win |
+          | GD (macOS) | $theirs_mac | $ours_mac |
+          | SDK commit | \`${sdk:0:7}\` | |
+          | Bindings commit | \`${bindings:0:7}\` | |
+
+          \`scripts/bump-geode.py\` and \`scripts/bump-lock.py\` update \`mod.json\`, the installers’ minimum Geode version, the loader bundled with Windows setup, and the SDK and bindings pins.
+
+          Players will need Geode ${VERSION%.*} or a newer minor in the same major series. Build and test in game before merging.
+          EOF
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --quiet -c "$BRANCH"
+          git add -A
+          git commit --quiet -m "build(deps): bump Geode from $CURRENT to $VERSION"
+          git push --quiet --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --label dependencies --title "build(deps): bump Geode from $CURRENT to $VERSION" --body-file "$body"
