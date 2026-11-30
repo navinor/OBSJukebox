@@ -46,20 +46,6 @@
       "platform": "all",
       "kind": "file"
     },
-    "cli-windows": {
-      "url": "https://github.com/geode-sdk/cli/releases/download/v4.0.2/geode-cli-v4.0.2-win.zip",
-      "sha256": "65f022dad7aa827ec9c52dd851fb4d30392a5b77c0a0740890bc8c5620709fec",
-      "destination": "geode-cli",
-      "platform": "windows",
-      "kind": "zip"
-    },
-    "cli-mac": {
-      "url": "https://github.com/geode-sdk/cli/releases/download/v4.0.2/geode-cli-v4.0.2-mac.zip",
-      "sha256": "a13a7873e73657bbd9222bc68f36b5edd99079ad1e3ce336ddd0319ff3e7a177",
-      "destination": "geode-cli",
-      "platform": "mac",
-      "kind": "zip"
-    },
     "obs-windows": {
       "url": "https://github.com/obsproject/obs-studio/releases/download/32.0.4/OBS-Studio-32.0.4-Windows-x64.zip",
       "sha256": "fd367a7f156319426f1a600720c1288ad0011da168dff41e0f94dbb18cc1dc0f",
@@ -74,5 +60,9 @@
       "platform": "mac",
       "kind": "file"
     }
+  },
+  "images": {
+    "geode-windows": "ghcr.io/geode-sdk/geode:windows-6.1.0@sha256:7df74c5a3006d47b04ffdee966bc9df1528a56993b50a13ed221362fc17789a4",
+    "geode-macos": "ghcr.io/geode-sdk/geode:macos-6.1.0@sha256:44bd2a83b4deb77f1dd9c2460ee44a236c957bcfbd9e764988046e137300a046"
   }
 }
