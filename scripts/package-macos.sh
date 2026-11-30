@@ -9,7 +9,7 @@ geode_version="${geode_version#v}"
 python3 scripts/fetch-dependencies.py mac --destination "$DEPENDENCY_ROOT"
 : ${GEODE_PAYLOAD:="$DEPENDENCY_ROOT/geode-macos-$geode_version"}
 : ${JUKEBOX_PACKAGE:="$DEPENDENCY_ROOT/fleym.nongd.geode"}
-: ${MOD_PACKAGE:="$song_root/build-mac/local.separate_song.geode"}
+: ${MOD_PACKAGE:="$song_root/artifacts/macos/local.separate_song.geode"}
 song_version=$(/usr/bin/plutil -extract version raw -o - mod.json)
 song_version="${song_version#v}"
 mkdir -p "$song_root/artifacts"

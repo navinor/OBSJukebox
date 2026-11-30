@@ -136,9 +136,6 @@ def fetch(platform, destination, include_obs, only=()):
             marker.write_text(
                 json.dumps({"archive": asset["sha256"], "files": files}, sort_keys=True)
             )
-    executable = destination / "geode-cli" / ("geode.exe" if platform == "windows" else "geode")
-    if executable.exists():
-        executable.chmod(executable.stat().st_mode | 0o111)
     print(destination)
 
 
@@ -153,7 +150,7 @@ if __name__ == "__main__":
         "--only",
         nargs="+",
         metavar="NAME",
-        help="Fetch only these lock entries, for example --only cli-windows",
+        help="Fetch only these lock entries, for example --only bindings",
     )
     args = parser.parse_args()
     fetch(args.platform, args.destination.resolve(), args.include_obs, args.only or ())

@@ -35,12 +35,10 @@ class BumpJukeboxTests(unittest.TestCase):
             changelog = (repo / "changelog.md").read_bytes()
             link = (repo / "src/JukeboxLink.cpp").read_bytes()
             lock_path = repo / "scripts/dependencies.lock.json"
-            other = json.loads(lock_path.read_text(encoding="utf-8"))["assets"]["cli-windows"][
-                "url"
-            ]
-            cli = re.search(r"/v([\d.]+)/", other)[1]
-            lock_path.write_bytes(lock_path.read_bytes().replace(cli.encode(), OLD.encode()))
-            other = other.replace(cli, OLD)
+            other = json.loads(lock_path.read_text(encoding="utf-8"))["assets"]["geode-win"]["url"]
+            pinned = re.search(r"/v([\d.]+)/", other)[1]
+            lock_path.write_bytes(lock_path.read_bytes().replace(pinned.encode(), OLD.encode()))
+            other = other.replace(pinned, OLD)
 
             subprocess.run(
                 [
@@ -69,7 +67,7 @@ class BumpJukeboxTests(unittest.TestCase):
             lock = json.loads(lock_path.read_text(encoding="utf-8"))
             self.assertEqual(lock["assets"]["jukebox"]["sha256"], SHA)
             self.assertIn("/v9.9.9/", lock["assets"]["jukebox"]["url"])
-            self.assertEqual(lock["assets"]["cli-windows"]["url"], other)
+            self.assertEqual(lock["assets"]["geode-win"]["url"], other)
             self.assertIn(
                 SHA.upper().encode(), (repo / "installer/windows/Program.cs").read_bytes()
             )
