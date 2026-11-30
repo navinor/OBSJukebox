@@ -348,8 +348,12 @@ int main() {
             one.stages[0].fft == 2048,
         "each new effect gets OBS ids no earlier effect had, even on the same group shifter"
     );
+    auto const last = freshStages(group, UINT16_MAX),
+               wrapped = freshStages(group, nextRun(UINT16_MAX));
     check(
-        freshStages(group, 0).stages[0].instance != 22, "a wrapped effect run still changes the ids"
+        nextRun(0) == 1 && nextRun(UINT16_MAX) == 1 &&
+            wrapped.stages[0].instance != last.stages[0].instance && wrapped.stages[0].instance != 22,
+        "the effect run skips 0 when it wraps, so the next effect's ids still change"
     );
     std::cout << checks << " game identity checks passed\n";
 }

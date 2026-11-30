@@ -322,13 +322,12 @@ struct EffectPick {
     // The first audible effect with shifts: its channel's, then each group's up to the SFX group.
     StageList stages;
     FMOD::Channel* channel = nullptr;
-    // Whether the channel picked last time is still audible.
-    bool lastAudible = false;
+    std::vector<FMOD::Channel*> audible;
 };
 
 static void observeEffectShifts(
-    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, FMOD::Channel* last,
-    EffectPick& pick, StageList const& above = {}, bool paused = false, int depth = 0
+    FMODAudioEngine* engine, FMOD::ChannelGroup* group, bool take, EffectPick& pick,
+    StageList const& above = {}, bool paused = false, int depth = 0
 ) {
     auto& observed = dspScratch();
     auto shifts = [&](FMOD::ChannelControl* control) {
@@ -357,7 +356,7 @@ static void observeEffectShifts(
             if (paused || channel->isPlaying(&playing) != FMOD_OK || !playing ||
                 channel->getPaused(&channelPaused) != FMOD_OK || channelPaused)
                 continue;
-            pick.lastAudible |= channel == last;
+            pick.audible.push_back(channel);
             if (pick.stages.count) continue;
             pick.stages = joined(stages, path);
             if (pick.stages.count) pick.channel = channel;
@@ -366,7 +365,7 @@ static void observeEffectShifts(
     for (int i = 0; i < count; ++i) {
         FMOD::ChannelGroup* child = nullptr;
         if (group->getGroup(i, &child) == FMOD_OK && child)
-            observeEffectShifts(engine, child, take, last, pick, path, paused, depth + 1);
+            observeEffectShifts(engine, child, take, pick, path, paused, depth + 1);
     }
 }
 
@@ -383,7 +382,8 @@ static void warnStageOverflow() {
 // after the shifts it takes over from single effects.
 static void sampleGroupStages() {
     static StageList keptEffects;
-    static FMOD::Channel* keptChannel = nullptr;
+    static std::vector<FMOD::Channel*> heard;
+    static uint16_t effectRun = 0;
     state.stages = {};
     state.stageCount = 0;
     state.effectsStages = {};
@@ -403,12 +403,14 @@ static void sampleGroupStages() {
     auto const tap = audio_tap::dspIndex();
     bool const take = tap && muteInGame();
     EffectPick pick;
-    observeEffectShifts(engine, engine->m_globalChannel, take, keptChannel, pick);
-    static uint16_t effectRun = 0;
-    if (!take) keptEffects = {};
-    else if (pick.lastAudible) keptEffects = effectStages(pick.stages, keptEffects);
-    else keptEffects = freshStages(pick.stages, ++effectRun);
-    keptChannel = take ? pick.channel : nullptr;
+    observeEffectShifts(engine, engine->m_globalChannel, take, pick);
+    // OBS's shifters run on while the picked effect was already playing at the last sample, even
+    // if another effect was picked then; an effect that started since gets fresh ones.
+    bool const playedBefore = std::find(heard.begin(), heard.end(), pick.channel) != heard.end();
+    if (!take || !pick.stages.count) keptEffects = {};
+    else if (playedBefore) keptEffects = effectStages(pick.stages, keptEffects);
+    else keptEffects = freshStages(pick.stages, effectRun = nextRun(effectRun));
+    heard = take ? std::move(pick.audible) : std::vector<FMOD::Channel*>{};
     if (keptEffects.overflow) warnStageOverflow();
     observed.clear();
     for (unsigned i = 0; i < keptEffects.count; ++i) {
@@ -796,7 +798,7 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
             auto same = [](PitchStage const& a, PitchStage const& b) {
                 return a.pitch == b.pitch && a.fft == b.fft && a.instance == b.instance;
             };
-            // A burst of effects with one shift sends nothing more.
+            // Only a change in OBS's effect stages sends; a fresh start always changes the ids.
             if (count != state.effectsStageCount ||
                 !std::equal(before.begin(), before.begin() + count, state.effectsStages.begin(), same))
                 sendState(state.status, state.playing);
