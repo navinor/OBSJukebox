@@ -404,9 +404,12 @@ static void sampleGroupStages() {
     bool const take = tap && muteInGame();
     EffectPick pick;
     observeEffectShifts(engine, engine->m_globalChannel, take, keptChannel, pick);
-    keptEffects = take ? effectStages(pick.stages, pick.lastAudible ? keptEffects : StageList{}) :
-                         StageList{};
+    static uint16_t effectRun = 0;
+    if (!take) keptEffects = {};
+    else if (pick.lastAudible) keptEffects = effectStages(pick.stages, keptEffects);
+    else keptEffects = freshStages(pick.stages, ++effectRun);
     keptChannel = take ? pick.channel : nullptr;
+    if (keptEffects.overflow) warnStageOverflow();
     observed.clear();
     for (unsigned i = 0; i < keptEffects.count; ++i) {
         auto const& stage = keptEffects.stages[i];

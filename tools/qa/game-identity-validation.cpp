@@ -341,5 +341,15 @@ int main() {
     full.count = 8;
     path = joined(full, group);
     check(path.count == 8 && path.overflow, "a joined path keeps eight stages and flags the rest");
+    auto const one = freshStages(group, 1), two = freshStages(group, 2);
+    check(
+        one.stages[0].instance != 22 && two.stages[0].instance != one.stages[0].instance &&
+            (one.stages[0].instance & 0xffffffffffffULL) == 22 && one.stages[0].pitch == .75f &&
+            one.stages[0].fft == 2048,
+        "each new effect gets OBS ids no earlier effect had, even on the same group shifter"
+    );
+    check(
+        freshStages(group, 0).stages[0].instance != 22, "a wrapped effect run still changes the ids"
+    );
     std::cout << checks << " game identity checks passed\n";
 }
