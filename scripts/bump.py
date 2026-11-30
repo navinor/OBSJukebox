@@ -102,7 +102,7 @@ def move_assets(lock, old, new, names):
     for name in names:
         asset = lock["assets"][name]
         if old not in asset["url"]:
-            raise SystemExit(f"{name} is not at {old}: {asset['url']}")
+            raise SystemExit(f"Expected version {old} in the {name} URL {asset['url']}")
         for field in ("url", "destination"):
             asset[field] = asset[field].replace(old, new)
         data[name] = download(asset["url"])
@@ -116,7 +116,7 @@ def apply_jukebox(root, new, release, sha):
     # A link in the release could point at a runner file, which the PR would then publish.
     for path in (release / "mod.json", headers.parent, headers, license, *headers.rglob("*")):
         if path.is_symlink():
-            raise SystemExit(f"The Jukebox release has a symbolic link: {path}")
+            raise SystemExit(f"Found a symbolic link in the Jukebox release at {path}")
     old = jukebox_version(root)
     lock = read_lock(root)
     jukebox = lock["assets"]["jukebox"]
@@ -143,9 +143,9 @@ def jukebox(root):
     current = jukebox_version(root)
     branch = f"jukebox/v{version}"
     if key(version) <= key(current):
-        return print(f"Jukebox {current} is current (latest release {tag}).")
+        return print(f"Keeping Jukebox {current}. The latest release is {tag}.")
     if pr_exists(branch):
-        return print(f"A PR for {branch} already exists.")
+        return print(f"Skipping {branch} because a PR already exists.")
     with tempfile.TemporaryDirectory() as directory:
         release = Path(directory)
         run(
@@ -168,19 +168,21 @@ def jukebox(root):
     body = ""
     if theirs["geode"].removeprefix("v").split(".")[0] != ours["geode"].split(".")[0]:
         body += (
-            f"> [!WARNING]\n> Jukebox {version} targets Geode {theirs['geode']}, but this branch"
-            f" targets Geode {ours['geode']}. Port to that Geode major before merging.\n\n"
+            f"> [!WARNING]\n> Jukebox {version} targets Geode {theirs['geode']}."
+            f" OBS Jukebox targets Geode {ours['geode']}."
+            " Port the mod to Jukebox's Geode major version before merging.\n\n"
         )
     body += (
-        f"Bumps Jukebox from {current} to [{tag}](https://github.com/Fleeym/jukebox/releases/tag/{tag}).\n\n"
+        f"Updates Jukebox from {current} to"
+        f" [{tag}](https://github.com/Fleeym/jukebox/releases/tag/{tag}).\n\n"
         f"| | Jukebox {version} | OBS Jukebox |\n|---|---|---|\n"
         f"| Geode | {theirs['geode']} | {ours['geode']} |\n"
         f"| GD (Windows) | {theirs['gd']['win']} | {ours['gd']['win']} |\n"
-        f"| GD (macOS) | {theirs['gd']['mac']} | {ours['gd']['mac']} |\n\n"
-        "`scripts/bump.py` has moved every version and SHA-256 pin and replaced the vendored"
-        " headers. Please review and test in-game before merging.\n"
+        f"| GD (macOS) | {theirs['gd'].get('mac', 'none')} | {ours['gd']['mac']} |\n\n"
+        "This PR updates all Jukebox version and SHA-256 pins and replaces the vendored headers."
+        " Review the changes and test in game before merging.\n"
     )
-    return branch, f"build(deps): bump Jukebox from {current} to {version}", body
+    return branch, f"build(deps): update Jukebox from {current} to {version}", body
 
 
 def bindings_commit(loader, sdk, resolve):
@@ -190,7 +192,7 @@ def bindings_commit(loader, sdk, resolve):
     shorts = {field.decode() for field in fields} - {sdk[:7]}
     found = [full for full in map(resolve, sorted(shorts)) if full]
     if len(found) != 1:
-        raise SystemExit(f"Expected one bindings commit in Geode.dll, found {found}")
+        raise SystemExit(f"Expected one bindings commit in Geode.dll. Found {found}.")
     return found[0]
 
 
@@ -221,7 +223,7 @@ def image_digest(tag):
             return None
         raise
     if not digest:
-        raise SystemExit(f"ghcr.io sent no digest for {tag}")
+        raise SystemExit(f"ghcr.io returned no Docker image digest for {tag}")
     return digest
 
 
@@ -241,12 +243,12 @@ def geode(root):
     current = json.loads((root / "mod.json").read_text(encoding="utf-8"))["geode"]
     branch = f"geode/v{version}"
     if key(version) <= key(current):
-        return print(f"Geode {current} is current (latest release {tag}).")
+        return print(f"Keeping Geode {current}. The latest release is {tag}.")
     if pr_exists(branch):
-        return print(f"A PR for {branch} already exists.")
+        return print(f"Skipping {branch} because a PR already exists.")
     digests = {platform: image_digest(f"{platform}-{version}") for platform in ("windows", "macos")}
     if not all(digests.values()):
-        return print(f"Geode {version} has no Docker images yet; the next run tries again.")
+        return print(f"Waiting for both Geode {version} Docker images. Retrying next run.")
     sdk = run("gh", "api", f"repos/geode-sdk/geode/commits/{tag}", "--jq", ".sha")
     cmake = base64.b64decode(
         run(
@@ -269,28 +271,29 @@ def geode(root):
     body = ""
     if version.split(".")[0] != current.split(".")[0]:
         body += (
-            f"> [!WARNING]\n> Geode {version} starts a new major version. Port the mod and"
-            " installers before merging.\n\n"
+            f"> [!WARNING]\n> Geode {version} moves this repo to a new major version."
+            " Port the mod and installers before merging.\n\n"
         )
     if theirs != ours:
         body += (
-            f"> [!WARNING]\n> Geode {version} targets a different Geometry Dash version. Update"
-            " `gd` in `mod.json` and the setup’s GD check before merging.\n\n"
+            f"> [!WARNING]\n> Geode {version} targets a different Geometry Dash version."
+            " Update `gd` in `mod.json` and the Geometry Dash check in setup before merging.\n\n"
         )
     body += (
-        f"Updates Geode from {current} to [{tag}](https://github.com/geode-sdk/geode/releases/tag/{tag}).\n\n"
+        f"Updates Geode from {current} to"
+        f" [{tag}](https://github.com/geode-sdk/geode/releases/tag/{tag}).\n\n"
         f"| | Geode {version} | OBS Jukebox |\n|---|---|---|\n"
         f"| GD (Windows) | {theirs['win']} | {ours['win']} |\n"
         f"| GD (macOS) | {theirs['mac']} | {ours['mac']} |\n"
         f"| SDK commit | `{sdk[:7]}` | |\n"
         f"| Bindings commit | `{bindings[:7]}` | |\n\n"
-        "`scripts/bump.py` updates `mod.json`, the installers’ minimum Geode version, the loader"
-        " bundled with Windows setup, the SDK and bindings pins, and the Docker images that build"
+        "This PR updates `mod.json`, the installers' minimum Geode version, the loader bundled"
+        " with Windows setup, the SDK and bindings pins, and the Docker images for building"
         " the mod.\n\n"
-        f"Players will need Geode {'.'.join(version.split('.')[:2])} or a newer minor in the same"
-        " major series. Build and test in game before merging.\n"
+        f"Players need Geode {'.'.join(version.split('.')[:2])} or a later minor in the same major"
+        " version. Build and test in game before merging.\n"
     )
-    return branch, f"build(deps): bump Geode from {current} to {version}", body
+    return branch, f"build(deps): update Geode from {current} to {version}", body
 
 
 def obs(root):
@@ -300,28 +303,29 @@ def obs(root):
     minor = ".".join(version.split(".")[:2])
     branch = f"obs/v{minor}"
     if key(minor) <= key(".".join(current.split(".")[:2])):
-        return print(f"OBS {current} is on the latest minor (latest release {tag}).")
+        return print(f"OBS {current} is current by major.minor. The latest release is {tag}.")
     if pr_exists(branch):
-        return print(f"A PR for {branch} already exists.")
+        return print(f"Skipping {branch} because a PR already exists.")
     sdk = lock["sources"]["obs-sdk"][1]
     tags = run("git", "ls-remote", "--tags", "https://github.com/obsproject/obs-studio.git")
     match = re.search(rf"^{sdk}\trefs/tags/(\S+)\^{{}}$", tags, re.M)
     if not match:
-        raise SystemExit(f"No OBS release tag points at the obs-sdk pin {sdk}")
+        raise SystemExit(f"No OBS release tag matches the obs-sdk commit {sdk}")
     headers = match[1]
     move_assets(lock, current, version, ["obs-windows", "obs-mac"])
     write_lock(root, lock)
     body = (
-        f"Updates the OBS version used in plugin CI from {current} to"
+        f"Updates OBS in plugin CI from {current} to"
         f" [{version}](https://github.com/obsproject/obs-studio/releases/tag/{tag}).\n\n"
-        f"The Windows and macOS plugins build against the OBS {headers} headers (`obs-sdk` in"
-        f" `scripts/dependencies.lock.json`), so those players need OBS"
-        f" {'.'.join(headers.split('.')[:2])} or later. The Linux plugin builds against Ubuntu’s"
+        f"The Windows and macOS plugins build against the OBS {headers} headers"
+        " (`obs-sdk` in `scripts/dependencies.lock.json`). OBS ignores the patch number when"
+        " loading plugins, so those players need OBS"
+        f" {'.'.join(headers.split('.')[:2])} or later. The Linux plugin builds against Ubuntu's"
         " `libobs`.\n\n"
-        "Check the release notes for `libobs` and plugin changes, then review this PR’s CI"
-        " results. Close the PR if CI can stay on the current version.\n"
+        "Read the release notes for `libobs` and plugin changes, then review the CI results."
+        " Close this PR to skip the release if CI can stay on its current OBS version.\n"
     )
-    return branch, f"build(deps): bump CI's OBS from {current} to {version}", body
+    return branch, f"build(deps): update OBS in CI from {current} to {version}", body
 
 
 def main():
