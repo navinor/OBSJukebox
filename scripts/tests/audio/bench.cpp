@@ -447,6 +447,9 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
     {
         SongSource source(nullptr);
         source.active = true;
+        source.testThreadCpuNs = [] {
+            return cpuNs();
+        };
         source.worker = std::thread([&] {
             source.run();
         });
@@ -762,6 +765,8 @@ int main(int argc, char** argv) {
 #endif
     writeLinkKey(processLinkKey());
     PitchShifter::prepareTables();
+    // On Windows the first reading spins 300 ms for the cycle rate; no measured thread may wait.
+    bench::cpuNs();
     // A count is digits only, so a GD song named 941913.mp3 stays a file name.
     bool const counted =
         argc > 2 && *argv[2] && std::strspn(argv[2], "0123456789") == std::strlen(argv[2]);
