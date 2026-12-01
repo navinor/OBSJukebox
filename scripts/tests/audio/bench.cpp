@@ -478,7 +478,7 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
             while (!source.testWorkersStarted.load(std::memory_order_acquire))
                 std::this_thread::yield();
             return std::map<std::string, uint64_t>{
-                {"output", cpuNs(source.worker)},
+                {"output", cpuNs(source.worker) - source.testLateEffectsNs},
                 {"music", cpuNs(source.decoderWorker)},
                 {"effects", cpuNs(source.effectsWorker)},
                 {"receiver", cpuNs(BenchAccess::worker(*receiver))}

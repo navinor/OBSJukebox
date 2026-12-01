@@ -881,7 +881,7 @@ struct SongSource {
     std::atomic<unsigned> testVoiceCount{0};
     std::atomic<unsigned> testMusicResets{0};
     std::atomic<unsigned> testEffectsResets{0};
-    std::atomic<uint64_t> testMaxMixNs{0}, testWakeMaxNs{0}, testLateFrames{0};
+    std::atomic<uint64_t> testMaxMixNs{0}, testWakeMaxNs{0}, testLateFrames{0}, testLateEffectsNs{0};
 
     // The effects the worker mixed for each recent staged block, for countLateEffects.
     struct DryBlock {
@@ -1417,7 +1417,11 @@ struct SongSource {
             ++testEffectsMissesRaw;
             testEffectsMisses += measured;
         }
-        if (measured && staged && hasEffects) countLateEffects(window, timestamp);
+        if (measured && staged && hasEffects) {
+            auto const begin = os_gettime_ns();
+            countLateEffects(window, timestamp);
+            testLateEffectsNs += os_gettime_ns() - begin;
+        }
 #endif
         for (size_t i = 0; i < audio.size(); ++i)
             audio[i] += effects[i];
