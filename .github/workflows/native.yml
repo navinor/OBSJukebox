@@ -2,10 +2,6 @@ name: Native builds
 on:
   workflow_dispatch:
   workflow_call:
-    inputs:
-      skip-macos:
-        type: boolean
-        default: false
   pull_request:
   push:
     branches: ['**']
@@ -17,7 +13,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        platform: ${{ fromJSON(inputs.skip-macos && '["windows"]' || '["windows", "macos"]') }}
+        platform: [windows, macos]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -101,7 +97,6 @@ jobs:
       - name: Installer regression tests
         run: dotnet run --project scripts/tests/installer/InstallerTests.csproj -c Release
   macos:
-    if: ${{ !inputs.skip-macos }}
     needs: mod
     runs-on: macos-15
     timeout-minutes: 45
@@ -186,7 +181,6 @@ jobs:
           path: artifacts/linux/OBS-Jukebox-Linux-x86_64.tar.gz
           if-no-files-found: error
   geode-package:
-    if: ${{ !inputs.skip-macos }}
     needs: mod
     runs-on: ubuntu-24.04
     timeout-minutes: 20

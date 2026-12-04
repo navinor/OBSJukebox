@@ -78,6 +78,24 @@ class BumpTests(unittest.TestCase):
             self.assertEqual((repo / "changelog.md").read_bytes(), changelog)
             self.assertEqual((repo / "src/JukeboxLink.cpp").read_bytes(), link)
 
+    def test_jukebox_keeps_the_minor_floor_for_a_patch_and_moves_it_for_a_minor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = copy_of_head(directory)
+            minor = bump.jukebox_version(repo).rsplit(".", 1)[0]
+            for new, floor in ((f"{minor}.99", minor), (NEW, NEW.rsplit(".", 1)[0])):
+                release = Path(directory, new)
+                (release / "jukebox/jukebox").mkdir(parents=True)
+                (release / "LICENSE").write_text("license\n")
+
+                bump.apply_jukebox(repo, new, release, "ab" * 32)
+
+                mod = json.loads((repo / "mod.json").read_text(encoding="utf-8"))
+                self.assertEqual(mod["dependencies"]["fleym.nongd"], f">=v{floor}.0")
+                self.assertIn(f"Jukebox {floor}.x", (repo / "README.md").read_text("utf-8"))
+                linux = (repo / "scripts/install-linux.sh").read_text("utf-8")
+                self.assertIn(re.escape(f"{floor}."), linux)
+            self.assertNotIn(re.escape(f"{minor}."), linux)
+
     def test_geode_moves_every_pin_the_commits_and_the_images(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = copy_of_head(directory)

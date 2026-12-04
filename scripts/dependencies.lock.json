@@ -40,8 +40,8 @@
       "kind": "zip"
     },
     "jukebox": {
-      "url": "https://github.com/Fleeym/jukebox/releases/download/v3.9.0/fleym.nongd.geode",
-      "sha256": "9716ba5ec762666f8a3ee14167645e3b2d3626fdb35ac467a14d3eade7eed6ff",
+      "url": "https://github.com/Fleeym/jukebox/releases/download/v3.9.1/fleym.nongd.geode",
+      "sha256": "319e09a27fadef4922d0d65a2aa0d6a428d2190b8a17ed83830161fb610c4518",
       "destination": "fleym.nongd.geode",
       "platform": "all",
       "kind": "file"

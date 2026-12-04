@@ -227,12 +227,14 @@ bool cellLayoutMatches() {
         auto dependency = Loader::get()->getLoadedMod("fleym.nongd");
         if (!dependency) return false;
         auto version = dependency->getVersion();
-        bool ok = version.toNonVString() == JUKEBOX_VERSION;
+        auto built = VersionInfo::parse(JUKEBOX_VERSION).unwrap();
+        bool ok = version.getMajor() == built.getMajor() && version.getMinor() == built.getMinor();
         if (!ok)
             log::warn(
-                "Jukebox {} is not {}; OBS Jukebox integration is disabled; following game audio",
+                "Jukebox {} is not {}.{}.x; OBS Jukebox integration is disabled",
                 version.toVString(),
-                JUKEBOX_VERSION
+                built.getMajor(),
+                built.getMinor()
             );
         return ok;
     }();

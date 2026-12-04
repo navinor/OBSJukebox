@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -60,7 +61,7 @@ class InstallerTransactionTests(unittest.TestCase):
                 mod.writestr(
                     "mod.json",
                     json.dumps(
-                        dict(id=mod_id, version="3.9.0" if name == "fleym.nongd" else "1.1.0")
+                        dict(id=mod_id, version="3.9.1" if name == "fleym.nongd" else "1.1.0")
                     ),
                 )
                 mod.writestr(f"{mod_id}.dll", "fixture")
@@ -166,6 +167,21 @@ class InstallerTransactionTests(unittest.TestCase):
         (self.game / "geode/mods/fleym.nongd.geode").unlink()
         self.run_installer("missing-jukebox")
         self.assert_originals()
+
+    def test_jukebox_on_the_pinned_minor_accepted(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        major, minor = map(int, re.search(r"set\(JUKEBOX_VERSION (\d+)\.(\d+)\.", cmake).groups())
+        for version, failure in (
+            (f"{major}.{minor + 1}.0", "next-minor"),
+            (f"v{major}.{minor}.2+local", "build-metadata"),
+            (f"{major}.{minor}.17", ""),
+        ):
+            with zipfile.ZipFile(self.game / "geode/mods/fleym.nongd.geode", "w") as mod:
+                mod.writestr("mod.json", json.dumps(dict(id="fleym.nongd", version=version)))
+                mod.writestr("fleym.nongd.dll", "fixture")
+            result = self.run_installer(failure)
+            if failure:
+                self.assertIn("Install Jukebox", result.stdout + result.stderr)
 
     def test_staging_failure_preserves_all_files(self):
         self.run_installer("stage-mod")
