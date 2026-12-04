@@ -862,14 +862,12 @@ static void pitchStoppedTailTest() {
         continuous.size() == 240 && stopped.size() == 240 && difference < 1e-5,
         "a stopped voice keeps shifted history through its first 5 ms instead of playing a raw tail"
     );
-    separate_song::Snapshot excluded;
-    excluded.groupExcluded = true;
-    excluded.timestamp = 300;
-    excluded.markStopped(100, 7);
+    separate_song::Snapshot late;
+    late.timestamp = 300;
+    late.markStopped(100, 7);
     check(
-        excluded.groupExcluded && !excluded.playing && excluded.timestamp == 300 &&
-            excluded.epoch == 7,
-        "a stopped replacement keeps its group exclusion and never predates its last sample"
+        !late.playing && late.timestamp == 300 && late.epoch == 7,
+        "a stopped voice never predates its last sample"
     );
 }
 

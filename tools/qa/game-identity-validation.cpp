@@ -266,5 +266,94 @@ int main() {
         stages.count == 8 && stages.stages[7].instance == 107 && stages.overflow,
         "more than eight qualified stages keep the first eight and report overflow"
     );
+
+    std::optional<WetDry> saved;
+    WetDry const fresh, custom{1.f, .5f, .5f};
+    check(
+        nextMix(true, fresh, saved) == mutedInGame && saved == fresh,
+        "muting a shifter saves the mix it had"
+    );
+    check(!nextMix(true, mutedInGame, saved) && saved == fresh, "a muted shifter is left muted");
+    check(
+        nextMix(false, mutedInGame, saved) == fresh && !saved,
+        "unmuting gives a muted shifter back the mix it had"
+    );
+    check(
+        !nextMix(false, mutedInGame, saved) && !saved,
+        "a shifter its owner set to the muted mix is never changed while the game is shifted"
+    );
+    nextMix(true, custom, saved);
+    check(nextMix(false, mutedInGame, saved) == custom, "unmuting restores an owner's own mix");
+    nextMix(true, fresh, saved);
+    check(
+        !nextMix(false, custom, saved) && !saved,
+        "a mix the owner changed while the shifter was muted stays the owner's"
+    );
+    nextMix(true, fresh, saved);
+    check(
+        nextMix(true, custom, saved) == mutedInGame && saved == custom,
+        "a shifter the owner unmuted is muted again, with the owner's new mix saved"
+    );
+    StageList kept, seen, none;
+    kept.count = 1;
+    kept.stages[0] = {1.5f, 4096, 0, 7};
+    seen.count = 1;
+    seen.stages[0] = {.75f, 4096, 0, 9};
+    auto shifts = effectStages(seen, none);
+    check(
+        shifts.count == 1 && shifts.stages[0].instance == 9,
+        "the first shifted effect sets OBS's SFX shifts"
+    );
+    shifts = effectStages(seen, kept);
+    check(
+        shifts.count == 1 && shifts.stages[0].instance == 7 && shifts.stages[0].pitch == .75f,
+        "a new effect's shifts keep OBS's running shifter and take the new pitch"
+    );
+    seen.stages[0].fft = 2048;
+    shifts = effectStages(seen, kept);
+    check(
+        shifts.stages[0].instance == 9 && shifts.stages[0].fft == 2048,
+        "a new FFT size starts a new shifter"
+    );
+    seen.count = 2;
+    seen.stages[0].fft = 4096;
+    shifts = effectStages(seen, kept);
+    check(
+        shifts.count == 2 && shifts.stages[0].instance == 9,
+        "a different number of shifts replaces the kept ones"
+    );
+    check(
+        effectStages(none, kept).count == 0,
+        "OBS's SFX shifts end once no shifted effect plays, so no held tail replays"
+    );
+    StageList channel, group;
+    channel.count = 1;
+    channel.stages[0] = {1.5f, 4096, 0, 21};
+    group.count = 1;
+    group.stages[0] = {.75f, 2048, 0, 22};
+    auto path = joined(channel, group);
+    check(
+        path.count == 2 && path.stages[0].instance == 21 && path.stages[1].instance == 22 &&
+            !path.overflow,
+        "an effect's channel shifts come before its group's"
+    );
+    StageList full;
+    full.count = 8;
+    path = joined(full, group);
+    check(path.count == 8 && path.overflow, "a joined path keeps eight stages and flags the rest");
+    auto const one = freshStages(group, 1), two = freshStages(group, 2);
+    check(
+        one.stages[0].instance != 22 && two.stages[0].instance != one.stages[0].instance &&
+            (one.stages[0].instance & 0xffffffffffffULL) == 22 && one.stages[0].pitch == .75f &&
+            one.stages[0].fft == 2048,
+        "each new effect gets OBS ids no earlier effect had, even on the same group shifter"
+    );
+    auto const last = freshStages(group, UINT16_MAX),
+               wrapped = freshStages(group, nextRun(UINT16_MAX));
+    check(
+        nextRun(0) == 1 && nextRun(UINT16_MAX) == 1 &&
+            wrapped.stages[0].instance != last.stages[0].instance && wrapped.stages[0].instance != 22,
+        "the effect run skips 0 when it wraps, so the next effect's ids still change"
+    );
     std::cout << checks << " game identity checks passed\n";
 }

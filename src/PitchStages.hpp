@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace separate_song {
@@ -43,5 +44,56 @@ inline StageList pitchStages(std::span<ObservedDsp const> dsps) {
         stage.instance = dsp.instance;
     }
     return list;
+}
+
+inline StageList joined(StageList list, StageList const& after) {
+    for (unsigned i = 0; i < after.count; ++i) {
+        if (list.count == list.stages.size()) {
+            list.overflow = true;
+            break;
+        }
+        list.stages[list.count++] = after.stages[i];
+    }
+    list.overflow |= after.overflow;
+    return list;
+}
+
+inline StageList effectStages(StageList seen, StageList const& kept) {
+    if (seen.count != kept.count) return seen;
+    for (unsigned i = 0; i < seen.count; ++i)
+        if (seen.stages[i].fft != kept.stages[i].fft) return seen;
+    for (unsigned i = 0; i < seen.count; ++i)
+        seen.stages[i].instance = kept.stages[i].instance;
+    return seen;
+}
+
+inline StageList freshStages(StageList stages, uint16_t run) {
+    for (unsigned i = 0; i < stages.count; ++i)
+        stages.stages[i].instance ^= uint64_t(run) << 48;
+    return stages;
+}
+
+inline uint16_t nextRun(uint16_t run) {
+    return run == UINT16_MAX ? 1 : uint16_t(run + 1);
+}
+
+struct WetDry {
+    float pre = 1.f, wet = 1.f, dry = 0.f;
+    bool operator==(WetDry const&) const = default;
+};
+
+inline constexpr WetDry mutedInGame{1.f, 0.f, 1.f};
+
+inline std::optional<WetDry> nextMix(bool mute, WetDry now, std::optional<WetDry>& saved) {
+    bool const ours = saved && now == mutedInGame;
+    if (mute) {
+        if (ours) return std::nullopt;
+        saved = now;
+        return mutedInGame;
+    }
+    if (!saved) return std::nullopt;
+    auto back = ours ? saved : std::nullopt;
+    saved.reset();
+    return back;
 }
 } // namespace separate_song

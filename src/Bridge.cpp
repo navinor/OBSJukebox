@@ -148,8 +148,7 @@ bool Bridge::start() {
 void Bridge::publish(Snapshot const& s) {
     if (socket == BAD_SOCKET) return;
     SongLinkPacket p;
-    p.flags = (s.enabled ? 1 : 0) | (s.playing ? 2 : 0) | (s.looping ? 4 : 0) |
-        (s.channelID >= 0 && s.groupExcluded ? 8 : 0);
+    p.flags = (s.enabled ? 1 : 0) | (s.playing ? 2 : 0) | (s.looping ? 4 : 0);
     p.epoch = s.epoch;
     p.attempt = s.attempt;
     p.position = s.position;
@@ -168,10 +167,9 @@ void Bridge::publish(Snapshot const& s) {
     copyText(p.status, s.status);
     copyText(p.level, s.level);
     copyText(p.song, s.song);
-    // An excluded voice has no stages of its own, as the receiver requires.
-    p.stageCount = s.channelID >= 0 && s.groupExcluded ? 0 : std::min<uint8_t>(s.stageCount, 8);
+    p.stageCount = std::min<uint8_t>(s.stageCount, 8);
     std::copy_n(s.stages.begin(), p.stageCount, p.stages);
-    // The receiver rejects effects stages on voice packets and flag 8 on global packets.
+    // The receiver rejects effects stages on voice packets.
     if (p.channelID < 0) {
         p.effectsStageCount = std::min<uint8_t>(s.effectsStageCount, 8);
         std::copy_n(s.effectsStages.begin(), p.effectsStageCount, p.effectsStages);

@@ -25,11 +25,12 @@
       "name": "Enable OBS Jukebox",
       "default": true
     },
-    "pitch-shift-replacement": {
-      "type": "bool",
-      "name": "Pitch shift the OBS song",
-      "description": "Follow other mods' pitch shift in OBS.",
-      "default": true
+    "pitch-shift": {
+      "type": "string",
+      "name": "Pitch shift applies to",
+      "description": "Determines whether pitch shifting set by other mods affects your game and OBS output, or just OBS.",
+      "default": "Both game and OBS",
+      "one-of": ["Both game and OBS", "Just OBS"]
     },
     "offset": {
       "type": "custom:obs-offset",

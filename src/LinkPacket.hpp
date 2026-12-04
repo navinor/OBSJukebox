@@ -9,8 +9,7 @@ struct SongFadePoint {
     float gain = 1.f;
 };
 
-// One FMOD pitch shifter on the path from a sound to the speakers, in signal order. `instance` is
-// the DSP address, so a shifter a mod recreates gets fresh state in OBS.
+// `instance` is the DSP address; effect stages may add a per-effect run in the top 16 bits.
 struct PitchStage {
     float pitch = 0;
     uint16_t fft = 0;

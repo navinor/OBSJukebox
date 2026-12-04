@@ -1667,7 +1667,6 @@ static void senderTest() {
     // A voice packet carries its stages; effects stages belong to the global packet, so the sender
     // must drop them here.
     s.channelID = 0;
-    s.groupExcluded = false;
     s.stageCount = 2;
     s.stages[0] = {.75f, 1024, 0, 41};
     s.stages[1] = {1.5f, 2048, 0, 42};
@@ -1686,23 +1685,7 @@ static void senderTest() {
             .has_value(),
         "the sender's voice packet is one the plugin accepts"
     );
-    // An excluded replacement has no stages of its own, even if the snapshot still holds some.
-    s.groupExcluded = true;
-    s.stageCount = 2;
-    b.publish(s);
-    b.flush();
-    check(
-        (published.flags & 8) && published.stageCount == 0 && signedWith(processLinkKey(), published),
-        "sender marks an excluded replacement voice and drops its stages"
-    );
-    check(
-        parseSongPacket(reinterpret_cast<unsigned char const*>(&published), sizeof(published))
-            .has_value(),
-        "the sender's excluded packet is one the plugin accepts"
-    );
-    // The global packet carries music and effects stages and never the voice-only flag.
     s.channelID = -1;
-    s.groupExcluded = true;
     s.stageCount = 2;
     s.stages[0] = {.75f, 1024, 0, 41};
     s.stages[1] = {1.5f, 2048, 0, 42};
@@ -1721,7 +1704,6 @@ static void senderTest() {
     );
     // The wire holds eight stages; a longer list keeps the first eight.
     s.channelID = 0;
-    s.groupExcluded = false;
     s.stageCount = 9;
     for (unsigned i = 0; i < 8; ++i)
         s.stages[i] = {1.f, 1024, 0, 100 + i};
