@@ -10,7 +10,7 @@ if(APPLE)
   target_link_libraries(${PROJECT_NAME} "-framework Cocoa" "-framework Security" "-framework CoreFoundation")
 endif()
 # The Jukebox version whose vendored headers the mod is built against. JukeboxLink turns the
-# integration off on any other version, since it reads Jukebox's fields at these headers' offsets.
+# integration off on any other minor version, since it reads Jukebox's fields at these headers' offsets.
 set(JUKEBOX_VERSION 3.9.1)
 target_include_directories(${PROJECT_NAME} PRIVATE vendor/jukebox-${JUKEBOX_VERSION})
 target_compile_definitions(${PROJECT_NAME} PRIVATE JUKEBOX_VERSION="${JUKEBOX_VERSION}")

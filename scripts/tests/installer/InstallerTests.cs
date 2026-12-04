@@ -251,6 +251,9 @@ static class InstallerTests
 		byte[] Loader(params string[] versions) => Encoding.UTF8.GetBytes("MZ\0junk {\"id\":\"other\"}\0" + string.Concat(versions.Select(v => $$"""{"geode":"{{v}}","id":"geode.loader","version":"{{v}}"}""" + "\0\x90\xff\0")));
 		Check(Engine.GeodeVersion(Loader("6.0.0")) == "6.0.0" && Engine.GeodeVersion(Loader("6.0.0-beta.3")) == "6.0.0-beta.3", "the Geode loader version comes from its embedded metadata, so a beta isn't mistaken for 6.0.0");
 		Check(Engine.GeodeVersion(Loader()) == null && Engine.GeodeVersion(Loader("6.0.0", "5.11.2")) == null, "a loader with no or conflicting embedded versions is not trusted");
+		var pinned = Engine.JukeboxVersion.Split('.').Select(int.Parse).ToArray();
+		var (jukeboxMajor, jukeboxMinor) = (pinned[0], pinned[1]);
+		Check(new[] { Engine.JukeboxVersion, $"{jukeboxMajor}.{jukeboxMinor}.0", $"{jukeboxMajor}.{jukeboxMinor}.17" }.All(Engine.JukeboxSupported) && !new[] { $"{jukeboxMajor}.{jukeboxMinor + 1}.0", $"{jukeboxMajor}.{jukeboxMinor}0.0", $"{jukeboxMajor + 1}.{jukeboxMinor}.0", $"{jukeboxMajor}.{jukeboxMinor}.", $"{jukeboxMajor}.{jukeboxMinor}.2+local", $"{jukeboxMajor}.{jukeboxMinor}.2-beta.1", $"{jukeboxMajor}.{jukeboxMinor}.2\n", $"{jukeboxMajor}.{jukeboxMinor}.\u0662", "without Windows support" }.Any(Engine.JukeboxSupported), $"any stable Jukebox {jukeboxMajor}.{jukeboxMinor}.x is accepted, and no other version");
 		var geode = Engine.TargetGeode.Split('.').Select(int.Parse).ToArray();
 		var (major, minor) = (geode[0], geode[1]);
 		var older = minor > 0 ? new[] { $"{major}.{minor - 1}.0", $"{major}.{minor - 1}.9" } : [];

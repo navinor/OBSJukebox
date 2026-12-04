@@ -118,6 +118,7 @@ def apply_jukebox(root, new, release, sha):
         if path.is_symlink():
             raise SystemExit(f"Found a symbolic link in the Jukebox release at {path}")
     old = jukebox_version(root)
+    old_minor, new_minor = old.rsplit(".", 1)[0], new.rsplit(".", 1)[0]
     lock = read_lock(root)
     jukebox = lock["assets"]["jukebox"]
     replace_pins(
@@ -125,10 +126,15 @@ def apply_jukebox(root, new, release, sha):
         [
             (old, new),
             (re.escape(old), re.escape(new)),
+            (f"{old_minor}.x", f"{new_minor}.x"),
+            (re.escape(f"{old_minor}."), re.escape(f"{new_minor}.")),
             (jukebox["sha256"].lower(), sha.lower()),
             (jukebox["sha256"].upper(), sha.upper()),
         ],
     )
+    mod = root / "mod.json"
+    floor = f"{new_minor}.0".encode()
+    mod.write_bytes(re.sub(rb'("fleym\.nongd": ">=v)[^"]*', rb"\g<1>" + floor, mod.read_bytes()))
     jukebox["url"] = jukebox["url"].replace(old, new)
     jukebox["sha256"] = sha.lower()
     write_lock(root, lock)
@@ -182,6 +188,11 @@ def jukebox(root):
         "This PR updates all Jukebox version and SHA-256 pins and replaces the vendored headers."
         " Review the changes and test in game before merging.\n"
     )
+    if key(version)[:2] == key(current)[:2]:
+        body += (
+            f"\nOBS Jukebox accepts every Jukebox {version.rsplit('.', 1)[0]}.x, so a header change"
+            " that moves a class's fields breaks players on the other patch releases.\n"
+        )
     return branch, f"build(deps): update Jukebox from {current} to {version}", body
 
 
