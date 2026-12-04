@@ -253,16 +253,6 @@ static void setHeardInGame() {
         if (saved) muted[dsp] = *saved;
         else if (found != muted.end()) muted.erase(found);
     }
-    std::erase_if(muted, [&](auto const& entry) {
-        if (std::binary_search(walked.begin(), walked.end(), entry.first)) return false;
-        WetDry now;
-        auto const result = entry.first->getWetDryMix(&now.pre, &now.wet, &now.dry);
-        if (result == FMOD_ERR_INVALID_HANDLE) return true;
-        if (result != FMOD_OK || muteInGame()) return false;
-        std::optional saved = entry.second;
-        auto next = nextMix(false, now, saved);
-        return !next || entry.first->setWetDryMix(next->pre, next->wet, next->dry) == FMOD_OK;
-    });
     walked.clear();
     followed.clear();
 }
