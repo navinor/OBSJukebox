@@ -60,7 +60,7 @@ class InstallerTransactionTests(unittest.TestCase):
                 mod.writestr(
                     "mod.json",
                     json.dumps(
-                        dict(id=mod_id, version="3.9.0" if name == "fleym.nongd" else "1.1.0")
+                        dict(id=mod_id, version="3.9.1" if name == "fleym.nongd" else "1.1.0")
                     ),
                 )
                 mod.writestr(f"{mod_id}.dll", "fixture")
