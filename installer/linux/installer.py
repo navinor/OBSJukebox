@@ -105,7 +105,7 @@ class SetupWindow:
         self.inputs.append(selection)
         ttk.Label(
             outer,
-            text="Needs Jukebox 3.9.0 (install it in GD) and Geode 6 under Proton.",
+            text="Needs Jukebox 3.9.x (install it in GD) and Geode 6 under Proton.",
             wraplength=680,
         ).grid(row=4, column=0, sticky="w", pady=(12, 8))
         choices = ttk.Frame(outer)
