@@ -1,3 +1,14 @@
+## v1.3.1
+- Now requires Geode 6.1.0 or later in the 6.x series. If you're on Geode 6.0.x, update Geode first
+- The macOS build is back now that Jukebox 3.9.1 supports macOS again. OBS song selection works with any stable Jukebox 3.9.x release
+- Replaced **Pitch shift the OBS song** with **Pitch shift applies to**. Choose **Both game and OBS** or **Just OBS**. With **Just OBS**, pitch shifts from other mods go to OBS and the game plays at normal pitch. Pitch from a level's sound effect triggers still plays in game
+- Replacement OBS songs now always follow pitch shifts
+- Windows setup now stops before installing on GD versions older than 2.2091. Windows updates keep GD open if Geode needs updating first
+- Fixed the update download link disappearing if you quit GD before reaching the main menu
+- Fixed a false update failure when setup was still running after a minute. Setup can still reopen GD afterward if you chose to reopen the game
+- OBS now says the update notice appears once per version. On macOS, **Close** replaces **Later**
+- Tightened permissions on the key that links GD and OBS on macOS and Linux
+
 ## v1.3.0
 - Updated for GD 2.2091 and Geode v6.0.0. If you intend on staying on 2.2081, keep using OBS Jukebox v1.2.5
 - Moved the position of the "Game/OBS" button under the Play button, to better fit the layout of the new pause menu
