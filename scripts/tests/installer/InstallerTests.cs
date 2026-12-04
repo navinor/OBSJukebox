@@ -26,7 +26,7 @@ static class InstallerTests
 		return Process.Start(new ProcessStartInfo(exe, "-n 120 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
 	}
 
-	static UpdateMode.Host FakeHost(List<string> events, (bool Gd, bool Obs)[] states, Action install, string? installed = null)
+	static UpdateMode.Host FakeHost(List<string> events, (bool Gd, bool Obs)[] states, Action install, string? installed = null, Func<string?>? geodeRefusal = null)
 	{
 		var at = -1;
 		return new(
@@ -34,7 +34,8 @@ static class InstallerTests
 			() => events.Add("sleep"),
 			() => { events.Add("install"); install(); },
 			() => events.Add("start-gd"),
-			() => installed);
+			() => installed,
+			geodeRefusal ?? (() => null));
 	}
 	static JsonNode ReadResult(string path) => JsonNode.Parse(File.ReadAllText(path))!;
 	static void Main()
@@ -250,6 +251,10 @@ static class InstallerTests
 		byte[] Loader(params string[] versions) => Encoding.UTF8.GetBytes("MZ\0junk {\"id\":\"other\"}\0" + string.Concat(versions.Select(v => $$"""{"geode":"{{v}}","id":"geode.loader","version":"{{v}}"}""" + "\0\x90\xff\0")));
 		Check(Engine.GeodeVersion(Loader("6.0.0")) == "6.0.0" && Engine.GeodeVersion(Loader("6.0.0-beta.3")) == "6.0.0-beta.3", "the Geode loader version comes from its embedded metadata, so a beta isn't mistaken for 6.0.0");
 		Check(Engine.GeodeVersion(Loader()) == null && Engine.GeodeVersion(Loader("6.0.0", "5.11.2")) == null, "a loader with no or conflicting embedded versions is not trusted");
+		var geode = Engine.TargetGeode.Split('.').Select(int.Parse).ToArray();
+		var (major, minor) = (geode[0], geode[1]);
+		var older = minor > 0 ? new[] { $"{major}.{minor - 1}.0", $"{major}.{minor - 1}.9" } : [];
+		Check(new[] { Engine.TargetGeode, $"{major}.{minor}.4", $"{major}.{minor + 9}.0" }.All(Engine.GeodeSupported) && !older.Concat([$"{Engine.TargetGeode}-beta.1", $"{major}.0{minor}.0", $"{major - 1}.11.2", $"{major + 1}.{minor}.0", $"1{major}.{minor}.0"]).Any(Engine.GeodeSupported), $"only stable Geode {major}.{minor} or a later {major}.x is accepted, since Geode won't load a mod built for {major}.{minor} on an older minor");
 		var exe = Path.Combine(Path.GetTempPath(), "obs-jukebox-gd-" + Guid.NewGuid().ToString("N") + ".exe");
 		try
 		{
@@ -364,6 +369,9 @@ static class InstallerTests
 			var events = new List<string>();
 			Check(UpdateMode.Run(o, FakeHost(events, [(true, false), (false, true), (false, false)], () => { })) == 0 && events.SequenceEqual(["sleep", "sleep", "install"]) && ReadResult(result)["status"]!.ToString() == "installed", "an update waits for GD and OBS, then installs");
 			Check(!events.Contains("start-gd"), "without the reopen flag, GD stays closed");
+			events.Clear();
+			string? Refuse() { events.Add(ReadResult(result)["status"]!.ToString() == "waiting" ? "checked after waiting" : "checked"); return "Geode 6.0.0 is installed."; }
+			Check(UpdateMode.Run(o, FakeHost(events, [(true, false), (false, false)], () => { }, geodeRefusal: Refuse)) == 1 && events.SequenceEqual(["checked"]) && ReadResult(result)["status"]!.ToString() == "failed" && ReadResult(result)["message"]!.ToString() == "Geode 6.0.0 is installed.", "an update refused by the installed Geode fails before waiting, so the mod never closes GD for it");
 			File.WriteAllText(flag, ""); events.Clear();
 			UpdateMode.Run(o, FakeHost(events, [(false, false)], () => { }));
 			Check(events.SequenceEqual(["install", "start-gd"]) && !File.Exists(flag), "the reopen flag starts GD after the install, once");

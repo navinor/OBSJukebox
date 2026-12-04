@@ -1,0 +1,45 @@
+name: Dependency bumps
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dependency: [jukebox, geode, obs]
+    # A second run could otherwise force-push over a bump branch the first just opened a PR for.
+    concurrency: bump-${{ matrix.dependency }}
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          # bump.py copies files from upstream releases, so git gets the token only to push.
+          persist-credentials: false
+      - name: Look for a newer release
+        id: bump
+        run: python3 scripts/bump.py ${{ matrix.dependency }} --body "$RUNNER_TEMP/body.md"
+      - name: Open the bump PR
+        if: steps.bump.outputs.branch
+        env:
+          BRANCH: ${{ steps.bump.outputs.branch }}
+          TITLE: ${{ steps.bump.outputs.title }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --quiet -c "$BRANCH"
+          git add -A
+          git commit --quiet -m "$TITLE"
+          gh auth setup-git
+          git push --quiet --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --label dependencies --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"

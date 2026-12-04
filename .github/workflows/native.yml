@@ -12,23 +12,44 @@ on:
 permissions:
   contents: read
 jobs:
+  mod:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(inputs.skip-macos && '["windows"]' || '["windows", "macos"]') }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: true
+      # Keyed by the locked inputs, so a dependency bump starts cold. It lives under the ignored
+      # build directory, which also keeps `git status` clean for packaging.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cpm
+          key: cpm-${{ matrix.platform }}-${{ hashFiles('scripts/dependencies.lock.json') }}
+          restore-keys: cpm-${{ matrix.platform }}-
+      - name: Build the mod in Geode's image
+        run: python3 scripts/build-mod.py ${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.platform == 'windows' && 'Windows-mod' || 'macOS-mod' }}
+          path: artifacts/${{ matrix.platform }}/local.separate_song.geode
+          if-no-files-found: error
   windows:
+    needs: mod
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      # Both caches are keyed by the locked inputs, so a dependency bump starts cold. They live
-      # under the ignored build directory, which also keeps `git status` clean for packaging.
-      CPM_SOURCE_CACHE: ${{ github.workspace }}/build/cpm
       CCACHE_DIR: ${{ github.workspace }}/build-windows/ccache
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           submodules: true
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: build/cpm
-          key: cpm-${{ runner.os }}-${{ hashFiles('scripts/dependencies.lock.json') }}
-          restore-keys: cpm-${{ runner.os }}-
+          name: Windows-mod
+          path: artifacts/windows
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -44,8 +65,8 @@ jobs:
           job-summary: ''
       - name: Fetch locked inputs
         run: python scripts/fetch-dependencies.py windows --include-obs
-      - name: Build mod and OBS plugin
-        run: ./scripts/build-windows.ps1 -ObsDirectory "$PWD/tools/pinned/obs" -LlvmDirectory "$env:ProgramFiles\LLVM\bin"
+      - name: Build OBS plugin
+        run: ./scripts/build-windows.ps1 -ObsDirectory "$PWD/tools/pinned/obs" -SkipMod
       - name: Package installer
         run: ./scripts/package-windows.ps1
       - name: Generate updater test fixtures
@@ -70,11 +91,6 @@ jobs:
           name: Windows-installer
           path: artifacts/windows/release
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: Windows-mod
-          path: artifacts/windows/local.separate_song.geode
-          if-no-files-found: error
   windows-installer-tests:
     runs-on: windows-2022
     timeout-minutes: 15
@@ -86,20 +102,19 @@ jobs:
         run: dotnet run --project scripts/tests/installer/InstallerTests.csproj -c Release
   macos:
     if: ${{ !inputs.skip-macos }}
+    needs: mod
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      CPM_SOURCE_CACHE: ${{ github.workspace }}/build/cpm
       CCACHE_DIR: ${{ github.workspace }}/build-mac/ccache
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           submodules: true
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: build/cpm
-          key: cpm-${{ runner.os }}-${{ hashFiles('scripts/dependencies.lock.json') }}
-          restore-keys: cpm-${{ runner.os }}-
+          name: macOS-mod
+          path: artifacts/macos
       - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         with:
           key: ${{ github.job }}-${{ runner.os }}-${{ hashFiles('scripts/dependencies.lock.json') }}
@@ -117,7 +132,7 @@ jobs:
           hdiutil attach tools/pinned/OBS.dmg -nobrowse -mountpoint "$RUNNER_TEMP/obs-mount"
           ditto "$RUNNER_TEMP/obs-mount/OBS.app" "$RUNNER_TEMP/OBS.app"
           hdiutil detach "$RUNNER_TEMP/obs-mount"
-      - name: Build mod and OBS plugin
+      - name: Build OBS plugin
         env:
           OBS_APP: ${{ runner.temp }}/OBS.app
         run: zsh scripts/build-macos.sh
@@ -146,13 +161,8 @@ jobs:
           name: macOS-installer
           path: artifacts/macos
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: macOS-mod
-          path: artifacts/macos/local.separate_song.geode
-          if-no-files-found: error
   linux-package:
-    needs: windows
+    needs: mod
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -176,13 +186,12 @@ jobs:
           path: artifacts/linux/OBS-Jukebox-Linux-x86_64.tar.gz
           if-no-files-found: error
   geode-package:
-    needs: [windows, macos]
-    runs-on: windows-2022
+    if: ${{ !inputs.skip-macos }}
+    needs: mod
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Fetch locked inputs
-        run: python scripts/fetch-dependencies.py windows --only cli-windows
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: Windows-mod
@@ -192,7 +201,7 @@ jobs:
           name: macOS-mod
           path: artifacts/macos
       - name: Merge the Windows and macOS packages
-        run: ./scripts/merge-geode.ps1
+        run: python3 scripts/build-mod.py merge
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Geode-mod

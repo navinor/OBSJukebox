@@ -1,8 +1,6 @@
 ﻿param(
     [string]$ObsDirectory = "$env:ProgramFiles\obs-studio",
-    [string]$GeodeSdk,
     [string]$DependencyRoot,
-    [string]$LlvmDirectory,
     [string]$Configuration = 'Release',
     [int]$Parallel = 4,
     [switch]$SkipMod
@@ -27,36 +25,14 @@ $launcher = @()
 if (Get-Command ccache -ErrorAction SilentlyContinue) {
     $launcher = @('-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache')
 }
-$requiredSdkVersion = (Get-Content -LiteralPath (Join-Path $root 'mod.json') -Raw | ConvertFrom-Json).geode.TrimStart('v')
-if (!$GeodeSdk) { $GeodeSdk = Join-Path $DependencyRoot 'geode-sdk' }
-$sdk = (Resolve-Path -LiteralPath $GeodeSdk).Path
-$sdkVersion = (Get-Content -LiteralPath (Join-Path $sdk 'VERSION') -Raw).Trim().TrimStart('v')
-if ($sdkVersion -ne $requiredSdkVersion) { throw "Expected SDK $requiredSdkVersion, found $sdkVersion" }
-$loaderDirectory = Join-Path $DependencyRoot "geode-windows-$sdkVersion"
-$loaderResources = Join-Path $loaderDirectory 'geode/resources/geode.loader'
+$geodeVersion = (Get-Content -LiteralPath (Join-Path $root 'mod.json') -Raw | ConvertFrom-Json).geode.TrimStart('v')
+# package-windows.ps1 bundles this loader folder, resources included, for players without Geode.
+$loaderResources = Join-Path $DependencyRoot "geode-windows-$geodeVersion/geode/resources/geode.loader"
 New-Item -ItemType Directory -Force -Path $loaderResources | Out-Null
 Copy-Item -Path (Join-Path $DependencyRoot 'geode-resources/*') -Destination $loaderResources -Recurse -Force
-# The SDK's CMake links against bin/<PROJECT_VERSION>, which drops any prerelease suffix.
-$sdkBinaryDirectory = Join-Path $sdk "bin\$($sdkVersion.Split('-')[0])"
-New-Item -ItemType Directory -Force -Path $sdkBinaryDirectory | Out-Null
-Copy-Item -LiteralPath "$loaderDirectory\Geode.lib" -Destination "$sdkBinaryDirectory\Geode.lib" -Force
 if (!$SkipMod) {
-    # Geode v6's headers fail on MSVC 19.44 with C3615 in utils/file.hpp.
-    $llvm = if ($LlvmDirectory) { $LlvmDirectory } else { Join-Path $root 'tools\llvm\bin' }
-    if (!(Test-Path -LiteralPath "$llvm\clang++.exe")) {
-        throw "No clang++.exe in $llvm; unpack LLVM into tools\llvm or pass -LlvmDirectory."
-    }
-    $clang = (Join-Path $llvm 'clang.exe').Replace('\', '/')
-    $clangxx = (Join-Path $llvm 'clang++.exe').Replace('\', '/')
-    $env:GEODE_SDK = $sdk.Replace('\', '/')
-    Reset-CMakeBuildDirectory -BuildDirectory "$buildRoot\mod" -Generator 'Ninja' -RepositoryRoot $root -Compiler $clangxx
-    & cmake -S $root -B "$buildRoot\mod" -G Ninja "-DCMAKE_BUILD_TYPE=$Configuration" "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clangxx" "-DGEODE_BINDINGS_REPO_PATH=$DependencyRoot/bindings" "-DGEODE_CLI=$DependencyRoot/geode-cli/geode.exe" '-DGEODE_DISABLE_PRECOMPILED_HEADERS=ON' '-DSKIP_BUILDING_CODEGEN=OFF' '-DOBS_JUKEBOX_QA=OFF' @launcher
-    if ($LASTEXITCODE) { throw 'Mod configuration failed.' }
-    & cmake --build "$buildRoot\mod" --parallel $Parallel
-    if ($LASTEXITCODE) { throw 'Mod compilation failed.' }
-    $mod = Get-ChildItem -LiteralPath "$buildRoot\mod" -Filter local.separate_song.geode -Recurse | Select-Object -First 1
-    if (!$mod) { throw 'Geode package was not produced.' }
-    Copy-Item -LiteralPath $mod.FullName -Destination "$output\local.separate_song.geode" -Force
+    & python (Join-Path $PSScriptRoot 'build-mod.py') windows --dependencies $DependencyRoot
+    if ($LASTEXITCODE) { throw 'Mod build failed. It runs in Docker, so start Docker Desktop first.' }
 }
 $obsDll = Join-Path $ObsDirectory 'bin\64bit\obs.dll'
 if (!(Test-Path -LiteralPath $obsDll)) { throw "OBS DLL not found at $obsDll" }
