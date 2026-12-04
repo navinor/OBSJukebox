@@ -195,7 +195,7 @@ static class Engine
 	internal const string JukeboxHash = "319E09A27FADEF4922D0D65A2AA0D6A428D2190B8A17ED83830161FB610C4518";
 	static readonly string JukeboxMinor = JukeboxVersion[..(JukeboxVersion.LastIndexOf('.') + 1)];
 	internal static readonly string NeededJukebox = "Jukebox " + JukeboxMinor + "x";
-	internal static bool JukeboxSupported(string version) => Regex.IsMatch(version, "^" + Regex.Escape(JukeboxMinor) + @"\d+$");
+	internal static bool JukeboxSupported(string version) => Regex.IsMatch(version, @"\A" + Regex.Escape(JukeboxMinor) + @"[0-9]+\z");
 	internal const uint GdTimestamp = 1792203143;
 	internal static uint ExeTimestamp(string exe)
 	{
