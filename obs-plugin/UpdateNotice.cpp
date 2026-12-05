@@ -45,7 +45,7 @@ bool outputActive() {
     return active;
 }
 
-std::string shownVersion() {
+std::string shownGd() {
     char* file = obs_module_config_path("update-notice");
     char* text = file ? os_quick_read_utf8_file(file) : nullptr;
     std::string shown = text ? text : "";
@@ -54,11 +54,11 @@ std::string shownVersion() {
     return shown;
 }
 
-void recordShown(std::string const& version) {
+void recordShown(std::string const& gd) {
     char* folder = obs_module_config_path("");
     char* file = obs_module_config_path("update-notice");
     if (folder && file && os_mkdirs(folder) != MKDIR_ERROR)
-        os_quick_write_utf8_file(file, version.data(), version.size(), false);
+        os_quick_write_utf8_file(file, gd.data(), gd.size(), false);
     bfree(folder);
     bfree(file);
 }
@@ -80,9 +80,9 @@ void check(ur::Version running) {
         latest = manifest;
     }
     auto version = ur::toString(manifest->version);
-    if (outputActive() || shownVersion() == version) return;
+    if (outputActive() || shownGd() == manifest->gd) return;
     auto answer = platform::ask({version, manifest->gd, ur::toString(running), OBS_JUKEBOX_GD});
-    if (answer) recordShown(version);
+    if (answer) recordShown(manifest->gd);
     if (answer.value_or(false)) platform::open(DOWNLOAD_PAGE);
 }
 } // namespace
