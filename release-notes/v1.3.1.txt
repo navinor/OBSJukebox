@@ -2,6 +2,10 @@
 > The macOS build is back now that Jukebox 3.9.1 supports macOS again!
 
 - You can now choose whether pitch shifting applies to just OBS, or both OBS and your game. With **Just OBS**, pitch shifts from other mods go to OBS and the game plays at normal pitch.
+
+  ![Pitch shift applies to set to Just OBS](https://github.com/navinor/OBSJukebox/raw/v1.3.1/docs/images/pitch-shift-just-obs.png)
+  ![Pitch shift applies to set to Both game and OBS](https://github.com/navinor/OBSJukebox/raw/v1.3.1/docs/images/pitch-shift-both.png)
+
 - Made OBS update notification more clear that it won't bother you again when you hit "No"
 - Minor security + QOL fixes
 - Bumped Jukebox to 3.9.1
