@@ -51,7 +51,8 @@ std::optional<bool> ask(Notice const& notice) {
     auto header = "OBS Jukebox " + notice.latest + " is out for Geometry Dash " + notice.latestGd;
     auto message = "Your version (" + notice.running + ") only works with GD " + notice.runningGd +
         ", so the game mod stops loading after the GD update. Install " + notice.latest +
-        " to get it working again. OBS won't ask about this version again.";
+        " to get it working again. OBS won't ask again until a release needs a different GD "
+        "version.";
     NSDictionary* content = @{
         (__bridge NSString*)kCFUserNotificationAlertHeaderKey : @(header.c_str()),
         (__bridge NSString*)kCFUserNotificationAlertMessageKey : @(message.c_str()),
