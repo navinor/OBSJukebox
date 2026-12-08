@@ -7,13 +7,13 @@ Separate GD/Song output for OBS. Also keeps sound effects. No driver/audio cable
 
 ## Installation
 
-1. Go to **Releases** on this repository's GitHub page.
-2. Download the setup for your platform (the .exe on Windows, the .zip on macOS).
-3. Run it. On Windows, tick **Install Jukebox 3.9.1** if you don't have Jukebox yet, and **Add GD Sounds to my existing OBS scenes** if you want setup to add the source. Both are off by default.
-4. It will ask you to close OBS and GD if they are running.
+1. Go to **Releases** on this repository's GitHub page. If you are GD 2.2081, install [v1.2.5](https://github.com/navinor/OBSJukebox/releases#release-v1.2.5). Otherwise, install the latest version.
+3. Download the setup for your platform (the .exe on Windows, the .zip on macOS).
+4. Run it. On Windows, tick **Install Jukebox 3.9.1** if you don't have Jukebox yet, and **Add GD Sounds to my existing OBS scenes** if you want setup to add the source. Both are off by default.
+5. It will ask you to close OBS and GD if they are running.
 <img width="716" height="643" alt="OBS Jukebox Windows setup" src="docs/images/setup-windows.png" />
 
-5. Install **Node IDs** from Geode's mod list in GD if you don't have it. OBS Jukebox doesn't load without it, and setup doesn't install it.
+6. Install **Node IDs** from Geode's mod list in GD if you don't have it. OBS Jukebox doesn't load without it, and setup doesn't install it.
 
 Done! Change OBS/Game volume in pause menu. Other options in geode mod menu.
 
