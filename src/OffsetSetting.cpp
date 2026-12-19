@@ -3,6 +3,7 @@
 #include <Geode/ui/Label.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 using namespace geode::prelude;
@@ -10,6 +11,8 @@ using namespace geode::prelude;
 namespace separate_song::offset_setting {
 namespace {
 std::string selectedLevel;
+std::atomic<double> cachedValue{0.0};
+std::atomic<bool> cacheReady{false};
 
 class OffsetNode final : public SettingValueNodeV3<OffsetSetting> {
     geode::Label* m_levelLabel = nullptr;
@@ -128,14 +131,37 @@ void selectLevel(std::string name) {
 void initialize() {
     auto result = Mod::get()->registerCustomSettingType("obs-offset", OffsetSetting::parse);
     if (!result) log::error("Could not register OBS offset setting: {}", result.unwrapErr());
+    SettingChangedEventV3(Mod::get(), "offset")
+        .listen([](std::shared_ptr<SettingV3> setting) {
+            if (auto offset = std::dynamic_pointer_cast<OffsetSetting>(setting)) {
+                cachedValue.store(offset->getValue(), std::memory_order_relaxed);
+                cacheReady.store(true, std::memory_order_release);
+            }
+        })
+        .leak();
+    if (auto setting = get()) {
+        cachedValue.store(setting->getValue(), std::memory_order_relaxed);
+        cacheReady.store(true, std::memory_order_release);
+    }
 }
 
 double value() {
-    auto setting = get();
-    return setting ? setting->getValue() : 0.0;
+    if (cacheReady.load(std::memory_order_acquire))
+        return cachedValue.load(std::memory_order_relaxed);
+    if (auto setting = get()) {
+        auto current = setting->getValue();
+        cachedValue.store(current, std::memory_order_relaxed);
+        cacheReady.store(true, std::memory_order_release);
+        return current;
+    }
+    return 0.0;
 }
 
 void setValue(double value) {
-    if (auto setting = get()) setting->setValue(value);
+    if (auto setting = get()) {
+        setting->setValue(value);
+        cachedValue.store(setting->getValue(), std::memory_order_relaxed);
+        cacheReady.store(true, std::memory_order_release);
+    }
 }
 } // namespace separate_song::offset_setting
