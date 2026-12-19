@@ -233,6 +233,7 @@ public:
         }
         ++testSeekCount;
 #endif
+        // position is phase within the retained PCM window, not the backend's read-ahead cursor.
         double cachedStart = position - (double(readPos) + phase) / 48000.;
         double cachedPhase = (seconds - cachedStart) * 48000.;
         if (seekValid && std::isfinite(cachedPhase) && cachedPhase >= 0 &&
@@ -326,15 +327,8 @@ public:
         float const* src = cache.data() + readPos * 2;
         double const phase0 = phase;
         double const endPhase = phase0 + double(frames - 1) * rate;
-        if (rate == 1.0 && frames <= available && phase0 >= 0 && phase0 == std::floor(phase0) &&
-            phase0 <= double(available - frames)) {
-            std::memcpy(output, src + size_t(phase0) * 2, frames * 2 * sizeof(float));
-            phase = phase0 + double(frames);
-        }
-        else if (
-            available >= 2 && phase0 >= 0 && rate >= 0 && std::isfinite(endPhase) &&
-            endPhase >= 0 && endPhase < double(available - 1)
-        ) {
+        if (available >= 2 && phase0 >= 0 && rate >= 0 && std::isfinite(endPhase) &&
+            endPhase >= 0 && endPhase < double(available - 1)) {
             for (size_t i = 0; i < frames; ++i) {
                 double const p = phase0 + double(i) * rate;
                 auto const at = size_t(p);
@@ -351,6 +345,8 @@ public:
         else {
             for (size_t i = 0; i < frames; ++i) {
                 auto const at = size_t(phase);
+                // Digital silence is valid PCM. Only a missing frame before the
+                // known end of the file is evidence of a stuck decoder.
                 if (at >= available && hasAudioAt(position + i * rate / 48000.))
                     unexpectedStarvation = true;
                 double const blend = phase - at;

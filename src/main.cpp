@@ -48,8 +48,7 @@ struct MusicVoice {
     FMOD::Channel* channel = nullptr;
     FMOD::Sound* sound = nullptr;
     double duration = 0;
-    float baseFrequency = 0.f;
-    bool hasBaseFrequency = false, durationValid = false;
+    bool durationValid = false;
     bool loop = false, scheduledStop = false, continuing = false, explicitlyStopped = false,
          dontReset = false;
     bool rateStopped = false;
@@ -490,15 +489,8 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
         existing->second.sound != sound || existing->second.source.path != filePath ||
         existing->second.engineChannelID != music.m_channelID || existing->second.continuing;
     float baseFrequency = 0.f;
-    bool hasBaseFrequency = false;
-    if (!newVoice) {
-        baseFrequency = existing->second.baseFrequency;
-        hasBaseFrequency = existing->second.hasBaseFrequency;
-    }
-    else {
-        hasBaseFrequency = sound->getDefaults(&baseFrequency, nullptr) == FMOD_OK;
-        if (!hasBaseFrequency) baseFrequency = 0.f;
-    }
+    bool const hasBaseFrequency = sound->getDefaults(&baseFrequency, nullptr) == FMOD_OK;
+    if (!hasBaseFrequency) baseFrequency = 0.f;
     auto sampled = playbackPosition(channel, baseFrequency, engine->m_globalChannel);
     if (!sampled) return false;
     auto [position, sampleTime] = *sampled;
@@ -513,8 +505,6 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
         voice.fadePoints.clear();
         voice.lastFade = 1.f;
         voice.explicitlyStopped = false;
-        voice.baseFrequency = baseFrequency;
-        voice.hasBaseFrequency = hasBaseFrequency;
         voice.source.path.assign(filePath);
     }
     voice.engineChannelID = music.m_channelID;

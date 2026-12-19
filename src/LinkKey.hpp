@@ -93,6 +93,8 @@ LINK_KEY_SHA_TARGET inline void shaNiStep(
     if constexpr (Step >= 1 && Step < 13) prev = _mm_sha256msg1_epu32(prev, cur);
 }
 
+// Blocks with the SHA extensions, as in Intel's reference code: the state is held as ABEF and
+// CDGH, and each step runs four rounds and extends the message schedule by four words.
 LINK_KEY_SHA_TARGET inline void compressBlocksWithShaInstructions(
     uint32_t* state, uint8_t const* data, size_t count
 ) {
@@ -172,6 +174,8 @@ LINK_KEY_SHA_TARGET inline void armShaStep(
     if constexpr (Step < 12) w0 = vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3);
 }
 
+// Blocks with the ARMv8 SHA-256 instructions: the state stays in order as ABCD and EFGH,
+// each step runs four rounds, and the first twelve steps extend the message schedule by four words.
 LINK_KEY_SHA_TARGET inline void compressBlocksWithShaInstructions(
     uint32_t* state, uint8_t const* data, size_t count
 ) {
@@ -287,7 +291,7 @@ public:
         auto bytes = static_cast<uint8_t const*>(data);
         total += size;
         if (used != 0) {
-            size_t const n = (std::min)(size, sizeof(block) - used);
+            size_t const n = (std::min)(size, sizeof(block) - used); // windows.h may define min
             std::memcpy(block + used, bytes, n);
             used += n;
             bytes += n;
@@ -333,6 +337,7 @@ public:
     }
 };
 
+// HMAC-SHA256 as RFC 2104 defines it.
 struct PreparedHmac {
     Sha256 innerInit;
     Sha256 outerInit;

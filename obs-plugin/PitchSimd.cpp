@@ -15,6 +15,27 @@
     #endif
 
 namespace pitch_simd {
+namespace detail {
+float scalarMagnitude(float re, float im) {
+    return std::abs(std::complex<float>(re, im));
+}
+
+float scalarArg(float re, float im) {
+    return std::arg(std::complex<float>(re, im));
+}
+
+void scalarPolar(float magnitude, float phase, float& re, float& im) {
+    if (magnitude == 0.f) {
+        re = 0.f;
+        im = 0.f;
+        return;
+    }
+    auto const value = std::polar(magnitude, phase);
+    re = value.real();
+    im = value.imag();
+}
+} // namespace detail
+
 // AVX in the CPU (CPUID 1, ECX bit 28) and its 256-bit registers saved by the OS: OSXSAVE (bit 27)
 // plus the SSE and AVX state bits (1 and 2) of XCR0.
 bool available() {

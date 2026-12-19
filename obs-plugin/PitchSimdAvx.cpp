@@ -1,10 +1,7 @@
-#include "PitchShifter.hpp"
-#include <cmath>
-#include <complex>
+// The pitch stage's AVX loops, out of line so they are defined once, not in every user's header.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
 
 #if defined(__x86_64__) || defined(_M_X64)
     #include <immintrin.h>
@@ -16,6 +13,12 @@
     #endif
 
 namespace pitch_simd {
+namespace detail {
+float scalarMagnitude(float re, float im);
+float scalarArg(float re, float im);
+void scalarPolar(float magnitude, float phase, float& re, float& im);
+} // namespace detail
+
 namespace {
 constexpr double exactPi = 3.14159265358979323846;
 constexpr double twoPi = 2.0 * exactPi;
@@ -311,9 +314,9 @@ PITCH_AVX_TARGET void magnitudes(float const* re, float const* im, float* out, s
             _mm256_add_pd(_mm256_mul_pd(real, real), _mm256_mul_pd(imaginary, imaginary));
         _mm_storeu_ps(out + k, _mm256_cvtpd_ps(_mm256_sqrt_pd(squares)));
     }
-    _mm256_zeroupper();
+    _mm256_zeroupper(); // the caller's SSE code runs next
     for (; k < count; ++k)
-        out[k] = std::abs(std::complex<float>(re[k], im[k]));
+        out[k] = detail::scalarMagnitude(re[k], im[k]);
 }
 
 PITCH_AVX_TARGET void polar(
@@ -321,7 +324,7 @@ PITCH_AVX_TARGET void polar(
 ) {
     __m128 const signBit = _mm_set1_ps(-0.f), zero = _mm_setzero_ps(), one = _mm_set1_ps(1.f);
     __m128 const two = _mm_set1_ps(2.f);
-    __m128 const infinity = _mm_set1_ps(std::numeric_limits<float>::infinity());
+    __m128 const infinity = _mm_castsi128_ps(_mm_set1_epi32(0x7f800000));
     size_t k = 0;
     for (; k + 4 <= count; k += 4) {
         __m128 const theta = _mm_loadu_ps(phase + k);
@@ -340,17 +343,8 @@ PITCH_AVX_TARGET void polar(
         );
         if (_mm_movemask_ps(nonfinite)) {
             _mm256_zeroupper();
-            for (size_t j = k; j < k + 4; ++j) {
-                if (magnitude[j] == 0) {
-                    re[j] = 0.f;
-                    im[j] = 0.f;
-                }
-                else {
-                    auto const value = std::polar(magnitude[j], phase[j]);
-                    re[j] = value.real();
-                    im[j] = value.imag();
-                }
-            }
+            for (size_t j = k; j < k + 4; ++j)
+                detail::scalarPolar(magnitude[j], phase[j], re[j], im[j]);
             continue;
         }
 
@@ -424,17 +418,8 @@ PITCH_AVX_TARGET void polar(
         _mm_storeu_ps(im + k, _mm_andnot_ps(zeroMagnitude, _mm_mul_ps(magnitude4, sinValue)));
     }
     _mm256_zeroupper();
-    for (; k < count; ++k) {
-        if (magnitude[k] == 0) {
-            re[k] = 0.f;
-            im[k] = 0.f;
-        }
-        else {
-            auto const value = std::polar(magnitude[k], phase[k]);
-            re[k] = value.real();
-            im[k] = value.imag();
-        }
-    }
+    for (; k < count; ++k)
+        detail::scalarPolar(magnitude[k], phase[k], re[k], im[k]);
 }
 
 PITCH_AVX_TARGET void arguments(float const* re, float const* im, float* out, size_t count) {
@@ -442,7 +427,7 @@ PITCH_AVX_TARGET void arguments(float const* re, float const* im, float* out, si
         _mm256_castsi256_pd(_mm256_set1_epi64x(static_cast<long long>(0x8000000000000000ull)));
     __m256d const zero = _mm256_setzero_pd(), one = _mm256_set1_pd(1.0);
     __m256d const piV = _mm256_set1_pd(atanPi), piOver2V = _mm256_set1_pd(atanPiOver2);
-    __m256d const inf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+    __m256d const inf = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7ff0000000000000LL));
     __m128i const expMask = _mm_set1_epi64x(0x7ff);
     __m128i const minus13 = _mm_set1_epi64x(-13);
     size_t k = 0;
@@ -453,6 +438,7 @@ PITCH_AVX_TARGET void arguments(float const* re, float const* im, float* out, si
         __m256d const ax = _mm256_andnot_pd(signBit, x);
         __m256d const xZero = _mm256_cmp_pd(ax, zero, _CMP_EQ_OQ);
         __m256d const bothZero = _mm256_and_pd(xZero, _mm256_cmp_pd(ay, zero, _CMP_EQ_OQ));
+        // A both-zero lane divides by 1, since dividing by zero raises a floating-point exception.
         __m256d const bigger = _mm256_blendv_pd(_mm256_max_pd(ax, ay), one, bothZero);
         __m256d const smaller = _mm256_min_pd(ax, ay);
         __m256d const swap = _mm256_cmp_pd(ay, ax, _CMP_GT_OQ);
@@ -532,18 +518,19 @@ PITCH_AVX_TARGET void arguments(float const* re, float const* im, float* out, si
     #else
                 int const lane = __builtin_ctz(static_cast<unsigned>(bad));
     #endif
-                out[k + lane] = std::arg(std::complex<float>(re[k + lane], im[k + lane]));
+                out[k + lane] = detail::scalarArg(re[k + lane], im[k + lane]);
                 bad &= bad - 1;
             }
         }
     }
     _mm256_zeroupper();
     for (; k < count; ++k)
-        out[k] = std::arg(std::complex<float>(re[k], im[k]));
+        out[k] = detail::scalarArg(re[k], im[k]);
 }
 } // namespace pitch_simd
 #else
 namespace pitch_simd {
+// available() is false off x86-64, so this is never called; stop loudly if that ever changes.
 void butterflies(float*, float*, float*, float*, size_t, float const*, float const*) {
     std::abort();
 }

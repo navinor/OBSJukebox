@@ -293,6 +293,14 @@ class Receiver {
             stagedCount = 0;
         }
 
+        bool allocated() const {
+            return storage != nullptr;
+        }
+
+        void adopt(std::unique_ptr<Storage> buf) {
+            if (!storage && buf) storage = std::move(buf);
+        }
+
         SongLinkPacket const& packetAt(size_t i) const {
             return storage->packets[(head + i) & mask];
         }
@@ -672,11 +680,15 @@ class Receiver {
     void accept(SongLinkPacket p, uint64_t now) {
         auto const senderTimestamp = p.timestamp;
         auto& voice = playback[p.channelID + 1];
+        // Keep a sampled state's timeline position stable even if its pause/stop update arrives
+        // after a clock correction. Translated timestamps alone cannot identify the same sample.
         uint64_t existingTimestamp = 0;
         if (voice.findSenderTimestamp(senderTimestamp, existingTimestamp))
             p.timestamp = existingTimestamp;
         else if (!clock.translate(p.timestamp)) return;
         if (p.timestamp > now + 100000000 || p.timestamp + 1000000000 < now) return;
+        // FMOD's sampled position time can repeat within a mixer block. A later packet at
+        // that time may pause/stop the voice or change its gain; it is not necessarily a duplicate.
         voice.insert(p, senderTimestamp);
         if (p.channelID == -1) {
             globalNonEmpty.store(!voice.empty(), std::memory_order_release);
@@ -769,7 +781,18 @@ class Receiver {
             return;
         probes.erase(found);
         bool changed = false;
+        std::vector<std::pair<int, std::unique_ptr<PlaybackRing::Storage>>> preallocs;
+        for (auto const& waiting : pending) {
+            int const idx = waiting.channelID + 1;
+            if (!playback[idx].allocated() &&
+                std::none_of(preallocs.begin(), preallocs.end(), [&](auto const& entry) {
+                    return entry.first == idx;
+                }))
+                preallocs.emplace_back(idx, std::make_unique<PlaybackRing::Storage>());
+        }
         std::lock_guard lock(mutex);
+        for (auto& [idx, buf] : preallocs)
+            playback[idx].adopt(std::move(buf));
         if (!clock.observe(p, now, changed)) return;
         if (changed) clearTimeline();
         for (auto& waiting : pending)
@@ -795,6 +818,8 @@ class Receiver {
 #ifndef OBS_JUKEBOX_QA
         if (stream != 0) return;
 #endif
+        // Checked before taking the lock that OBS's audio thread also takes: a packet for another
+        // session costs no HMAC over its 4 KB.
         auto const packetSession =
             readWireField<uint64_t>(data, offsetof(EffectsPacketV3, sessionID));
         if (!session || packetSession != session || !signedEffectsWire(sessionKey, data, size))
@@ -843,7 +868,11 @@ class Receiver {
     }
 
     void handleSong(SongLinkPacket const& p, LinkKey const& key, sockaddr_in const& from, uint64_t now) {
+        std::unique_ptr<PlaybackRing::Storage> prealloc;
+        if (!playback[p.channelID + 1].allocated())
+            prealloc = std::make_unique<PlaybackRing::Storage>();
         std::lock_guard lock(mutex);
+        if (prealloc) playback[p.channelID + 1].adopt(std::move(prealloc));
         if (session != p.sessionID || from.sin_port != peer.sin_port || key != sessionKey) {
             if (lastSongReceived && now - lastSongReceived <= sessionTimeoutNs) return;
             blog(
@@ -1012,6 +1041,8 @@ public:
             window.push_back(voice.packetAt(next));
     }
 
+    // A packet runs until the next packet in sequence, its last sample blending into that packet's
+    // first, so seams sound like any other pair of samples and sub-sample gaps from the tap vanish.
     void mixEffects(float* output, size_t frames, uint64_t start, float gain) {
         if (gain == 0.f || !frames || !hasEffectsPackets.load(std::memory_order_acquire)) return;
         std::lock_guard lock(mutex);
@@ -1025,6 +1056,8 @@ public:
             auto const& p = effects.packetAt(idx);
             double const duration = double(p.frames) / p.sampleRate;
             EffectsPacket const* next = nullptr;
+            // Only join adjacent audio: sequence numbers cannot tell a mixer stall from
+            // uninterrupted capture. Two source samples cover tap, clock slew and rounding.
             if (idx + 1 < effects.size()) {
                 auto const& after = effects.packetAt(idx + 1);
                 if (after.sampleRate == p.sampleRate && after.sequence == p.sequence + 1 &&
@@ -1054,20 +1087,18 @@ public:
                 ++iEnd;
             if (iBegin >= iEnd) continue;
             double const sr = double(p.sampleRate);
-            double const rateRatio = sr / blockRate;
-            double const pos0 = delta * sr;
             double const seamEst = (lastTime - delta) * blockRate;
             size_t iSeam = seamEst <= double(iBegin) ? iBegin :
                 seamEst >= double(iEnd)              ? iEnd :
                                                        size_t(std::ceil(seamEst));
             while (iSeam > iBegin &&
-                   unsigned(std::max(0.0, pos0 + double(iSeam - 1) * rateRatio)) >= p.frames - 1)
+                   unsigned((delta + double(iSeam - 1) / blockRate) * sr) >= p.frames - 1)
                 --iSeam;
-            while (iSeam < iEnd &&
-                   unsigned(std::max(0.0, pos0 + double(iSeam) * rateRatio)) < p.frames - 1)
+            while (iSeam < iEnd && unsigned((delta + double(iSeam) / blockRate) * sr) < p.frames - 1)
                 ++iSeam;
             for (size_t i = iBegin; i < iSeam; ++i) {
-                double const pos = std::max(0.0, pos0 + double(i) * rateRatio);
+                double const time = delta + double(i) / blockRate;
+                double const pos = time * sr;
                 unsigned const a = unsigned(pos);
                 double const blend = pos - double(a);
                 float const f0 = p.samples[a * 2];
@@ -1084,10 +1115,9 @@ public:
                 if (next && length > lastTime) {
                     float const t0 = next->samples[0];
                     float const t1 = next->samples[1];
-                    double const invSeam = 1.0 / (length - lastTime);
                     for (size_t i = iSeam; i < iEnd; ++i) {
                         double const time = delta + double(i) / blockRate;
-                        double const blend = (time - lastTime) * invSeam;
+                        double const blend = (time - lastTime) / (length - lastTime);
                         output[i * 2] += gain * float(double(f0) + (double(t0) - double(f0)) * blend);
                         output[i * 2 + 1] +=
                             gain * float(double(f1) + (double(t1) - double(f1)) * blend);
@@ -1423,6 +1453,8 @@ struct SongSource {
             playing = decoder.seek(target);
             v.fadeIn = 0;
         }
+        // Errors under the 40 ms seek threshold (FMOD's output clock drifting against
+        // OBS's) are steered out by playing up to 0.5% fast or slow, under 9 cents.
         double rate = p.rate * (1 + std::clamp((target - decoder.position) * .5, -.005, .005));
         bool audible = playing;
         if (playing) {
@@ -1455,6 +1487,8 @@ struct SongSource {
         if (expectedAudio && (!playing || starved)) {
             if (!v.starvedSince) v.starvedSince = time;
             if (time >= v.starvedSince + 100000000 && Clock::now() >= v.recoverAt) {
+                // Recreate a backend that accepted a seek but stopped delivering PCM. The next
+                // block seeks from its own timestamp and never resumes the pre-stall position.
                 v.recoverAt = Clock::now() + std::chrono::seconds(1);
                 decoder.open(v.resolvedPath);
                 v.lastEpoch = ~0u;
