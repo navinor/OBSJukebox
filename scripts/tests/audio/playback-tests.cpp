@@ -155,7 +155,7 @@ static void transitionTest() {
     auto fadedIn = std::max(base, sim.output.front().timestamp) +
         crossfadeNs; // the source fades in when it starts
     for (auto const& block : sim.output)
-        for (size_t frame = 0; frame < 480; ++frame) {
+        for (size_t frame = 0; frame < blockFrames; ++frame) {
             auto at = block.timestamp + frame * 1000000000 / 48000;
             if (at < base) continue;
             size_t event = 0;
@@ -224,7 +224,7 @@ static void declickTest() {
     float previous = 0, largestStep = 0;
     bool silentWhilePaused = false, negativeAfterChange = false;
     for (auto const& block : sim.output)
-        for (size_t frame = 0; frame < 480; ++frame) {
+        for (size_t frame = 0; frame < blockFrames; ++frame) {
             float sample = block.samples[frame * 2];
             largestStep = std::max(largestStep, std::abs(sample - previous));
             previous = sample;
@@ -300,7 +300,7 @@ static void staleStatusEffectsTest() {
     bool correct = true;
     unsigned count = 0;
     for (auto const& b : sim.output)
-        for (size_t i = 0; i < 480; ++i) {
+        for (size_t i = 0; i < blockFrames; ++i) {
             auto at = b.timestamp + i * 1000000000 / 48000;
             if (at < base + 10000000 || at > base + 90000000) continue;
             correct &= std::abs(b.samples[i * 2] - .25f) < .00001;
@@ -744,7 +744,7 @@ static void mainThreadStallTest(Silence silence) {
     sim.advance(60000000);
     unsigned audible = 0, frames = 0;
     for (auto const& b : sim.output)
-        for (unsigned i = 0; i < 480; ++i) {
+        for (unsigned i = 0; i < blockFrames; ++i) {
             auto delta = int64_t(b.timestamp + i * 1000000000ULL / 48000) - int64_t(mappedBase);
             if (delta < 500000000 || delta > 750000000) continue;
             ++frames;
@@ -839,7 +839,7 @@ static void foreignClockTest(int64_t offset) {
             ++samples;
         }
     check(
-        samples >= 4 && correct,
+        samples >= 2 && correct,
         "foreign clock plus 100 ms delivery delay preserves the sampled position"
     );
     auto accepted = receiver->get().packet;
@@ -892,7 +892,7 @@ static void multipleVoiceFadeTest() {
     bool mixed = true, survived = true;
     unsigned fadeFrames = 0, remainingFrames = 0;
     for (auto const& block : sim.output)
-        for (unsigned frame = 0; frame < 480; ++frame) {
+        for (unsigned frame = 0; frame < blockFrames; ++frame) {
             auto at = block.timestamp + frame * 1000000000ULL / 48000;
             auto elapsed = double(int64_t(at) - int64_t(base)) / 1e9;
             double ramp = .1 + (1 + elapsed) * .1;
@@ -1140,7 +1140,7 @@ static void shortLoopTest() {
     // Voices fade in over 5 ms when the source starts.
     auto faded = sim.output.front().timestamp + 5000000;
     for (auto const& block : sim.output)
-        for (unsigned frame = 0; frame < 480; ++frame) {
+        for (unsigned frame = 0; frame < blockFrames; ++frame) {
             auto at = block.timestamp + frame * 1000000000ULL / 48000;
             double elapsed = double(int64_t(at) - int64_t(mapped)) / 1e9;
             if (elapsed < .12 || elapsed > .20 || at < faded) continue;
@@ -1243,7 +1243,7 @@ static void foreignEffectsTest() {
     bool correct = true;
     unsigned frames = 0;
     for (auto const& b : sim.output)
-        for (unsigned i = 0; i < 480; ++i) {
+        for (unsigned i = 0; i < blockFrames; ++i) {
             auto at = b.timestamp + i * 1000000000ULL / 48000;
             auto delta = int64_t(at) - int64_t(mappedBase);
             if (delta < 0 || delta > 100000000) continue;
@@ -1297,7 +1297,7 @@ static void changedClockTest() {
             ++count;
         }
     check(
-        correct && count >= 6, "playback resumes at the sampled position after a clock-origin change"
+        correct && count >= 3, "playback resumes at the sampled position after a clock-origin change"
     );
 }
 
@@ -1352,7 +1352,7 @@ static void effectsSeamTest(unsigned sampleRate) {
     double worst = 0;
     unsigned count = 0;
     for (auto const& b : sim.output)
-        for (size_t i = 0; i < 480; ++i) {
+        for (size_t i = 0; i < blockFrames; ++i) {
             auto at = b.timestamp + i * 1000000000 / 48000;
             if (at < mapped + 10000000 || at > mapped + 100000000) continue;
             double u = (double(at) - double(mapped)) * sampleRate / 1e9, whole = std::floor(u);
@@ -1421,7 +1421,7 @@ static void driftCorrectionTest() {
     // ramp.wav plays .1+seconds*.1, so a sample gives back the song position OBS played
     auto behind = [&](uint64_t time) {
         for (auto const& b : sim.output)
-            if (time >= b.timestamp && time < b.timestamp + 10000000) {
+            if (time >= b.timestamp && time < b.timestamp + SongSource::blockNs) {
                 size_t frame = size_t((time - b.timestamp) * 48000 / 1000000000);
                 double played = (b.samples[frame * 2] - .1) / .1,
                        reported = 1.07 + double(int64_t(time) - int64_t(base) - 50000000) / 1e9;
@@ -1472,7 +1472,7 @@ static void speedhackTest(
     int heard = 0;
     for (uint64_t t = base + measureFrom; t < base + measureFrom + measureNs; t += 50000000)
         for (auto const& b : sim.output)
-            if (t >= b.timestamp && t < b.timestamp + 10000000) {
+            if (t >= b.timestamp && t < b.timestamp + SongSource::blockNs) {
                 size_t frame = size_t((t - b.timestamp) * 48000 / 1000000000);
                 if (b.samples[frame * 2] == 0) break;
                 ++heard;

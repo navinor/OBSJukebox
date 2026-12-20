@@ -363,7 +363,8 @@ static void render(unsigned seconds, std::string const& only) {
             cpu[step] += used;
             allocations[step] += pitchAllocationCount;
         };
-        uint64_t const blocks = uint64_t(seconds) * 100 + warmup;
+        uint64_t const blocksPerSecond = blockRate / blockFrames;
+        uint64_t const blocks = uint64_t(seconds) * blocksPerSecond + warmup;
         for (uint64_t block = 0; block < blocks; ++block) {
             bool const measured = block >= warmup;
             if (w.voices || w.effects || w.groupStage) {
@@ -432,13 +433,15 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
     receiver = std::make_shared<Receiver>();
     resetOutput();
     bool const idle = !w.voices && !w.effects && !w.groupStage;
+    separate_song::shm::ShmProducer shmProducer;
+    bool const useShm = !idle && shmProducer.open(receiverPort());
     SyncedSender sender(0);
-    if (!idle && !sender.synchronize()) {
+    if (!idle && !useShm && !sender.synchronize()) {
         std::cout << "  sender did not synchronize\n";
         return result;
     }
     result.synchronized = true;
-    auto effectsSocket = socket(AF_INET, SOCK_DGRAM, 0);
+    auto effectsSocket = useShm ? BAD_SOCKET : socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(receiverPort());
@@ -459,16 +462,29 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
             AudioThreadScheduling const scheduling;
             while (!stop) {
                 for (auto e : game.effectsPackets(os_gettime_ns(), sender.session)) {
-                    int const size = int(offsetof(EffectsPacketV3, samples) + e.frames * 8);
-                    signPacket(processLinkKey(), e, size);
-                    sendto(
-                        effectsSocket,
-                        reinterpret_cast<char const*>(&e),
-                        size,
-                        0,
-                        reinterpret_cast<sockaddr*>(&addr),
-                        sizeof(addr)
-                    );
+                    if (useShm) {
+                        separate_song::shm::ShmEffectsPayload payload{};
+                        payload.sequence = e.sequence;
+                        payload.sampleRate = e.sampleRate;
+                        payload.frames = e.frames;
+                        payload.stream = e.stream;
+                        payload.sessionID = e.sessionID;
+                        payload.timestamp = e.timestamp;
+                        std::memcpy(payload.samples, e.samples, size_t(e.frames) * 2 * sizeof(float));
+                        shmProducer.pushEffects(payload);
+                    }
+                    else {
+                        int const size = int(offsetof(EffectsPacketV3, samples) + e.frames * 8);
+                        signPacket(processLinkKey(), e, size);
+                        sendto(
+                            effectsSocket,
+                            reinterpret_cast<char const*>(&e),
+                            size,
+                            0,
+                            reinterpret_cast<sockaddr*>(&addr),
+                            sizeof(addr)
+                        );
+                    }
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -509,9 +525,16 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
                 resetOutput();
                 measuring = true;
             }
-            if (!idle)
-                for (auto const& p : game.songPackets(now))
-                    sender.send(p, now);
+            if (!idle) {
+                for (auto p : game.songPackets(now)) {
+                    if (useShm) {
+                        p.sessionID = sender.session;
+                        p.timestamp = now;
+                        shmProducer.pushSong(p);
+                    }
+                    else sender.send(p, now);
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         auto const cpuEnd = threadCpu();
@@ -556,7 +579,8 @@ static ThreadsResult threads(Workload const& w, unsigned seconds, bool keepSampl
             lateness.spread().c_str()
         );
     }
-    closeSocket(effectsSocket);
+    if (effectsSocket != BAD_SOCKET) closeSocket(effectsSocket);
+    shmProducer.shutdown();
     receiver.reset();
     return result;
 }
@@ -660,37 +684,70 @@ static void fidelity() {
             }
         }
     }
-    std::cout << "against the 41b8647 reference on held-out audio (+0 and -0 count as equal)\n";
+    std::cout << "against the 41b8647 reference on held-out audio\n";
+    auto compareStats = [](std::vector<float> const& ship,
+                           std::vector<float> const& ref,
+                           double& xy,
+                           double& xx,
+                           double& yy,
+                           double& err2,
+                           size_t& count) {
+        size_t const n = std::min(ship.size(), ref.size());
+        for (size_t i = 0; i < n; ++i) {
+            double const x = ship[i], y = ref[i];
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+            err2 += (x - y) * (x - y);
+        }
+        count += n;
+    };
     for (auto const& [name, signal] : heldout::suite(240000)) {
         heldout::Difference difference;
+        double xy = 0, xx = 0, yy = 0, err2 = 0;
+        size_t count = 0;
         for (uint32_t fft : {256u, 512u, 1024u, 2048u, 4096u})
             for (float pitch : {.5f, .75f, 1.f, 1.25f, 1.5f, 2.f})
                 for (size_t gate : {256, 480})
-                    for (auto const& calls : heldout::callPatterns)
-                        difference.add(
-                            heldout::shift<PitchShifter>(signal, pitch, fft, gate, calls),
-                            heldout::shift<reference_41b8647::PitchShifter>(
-                                signal, pitch, fft, gate, calls
-                            )
+                    for (auto const& calls : heldout::callPatterns) {
+                        auto const s = heldout::shift<PitchShifter>(signal, pitch, fft, gate, calls);
+                        auto const r = heldout::shift<reference_41b8647::PitchShifter>(
+                            signal, pitch, fft, gate, calls
                         );
+                        difference.add(s, r);
+                        compareStats(s, r, xy, xx, yy, err2, count);
+                    }
+        double const corr = (xx > 0 && yy > 0) ? xy / std::sqrt(xx * yy) : 1.0;
+        double const db = (xx > 0 && yy > 0) ? 10.0 * std::log10(xx / yy) : 0.0;
+        double const rms = count ? std::sqrt(err2 / double(count)) : 0.0;
         std::printf(
-            "  %-18s %zu differing samples, max difference %g\n",
+            "  %-18s corr %.6f, level %+.4f dB, RMS err %.6f, max diff %g (%zu differing)\n",
             name,
-            difference.samples,
-            difference.max
+            corr,
+            db,
+            rms,
+            difference.max,
+            difference.samples
         );
     }
     heldout::Difference chains;
+    double cxy = 0, cxx = 0, cyy = 0, cerr2 = 0;
+    size_t ccount = 0;
     for (auto const& signal :
-         {heldout::noise(480000, 13), heldout::mono(480000), heldout::monoThenStereo(480000)})
-        chains.add(
-            heldout::chain<PitchChain>(signal), heldout::chain<reference_41b8647::PitchChain>(signal)
-        );
+         {heldout::noise(480000, 13), heldout::mono(480000), heldout::monoThenStereo(480000)}) {
+        auto const s = heldout::chain<PitchChain>(signal);
+        auto const r = heldout::chain<reference_41b8647::PitchChain>(signal);
+        chains.add(s, r);
+        compareStats(s, r, cxy, cxx, cyy, cerr2, ccount);
+    }
     std::printf(
-        "  %-18s %zu differing samples, max difference %g\n",
+        "  %-18s corr %.6f, level %+.4f dB, RMS err %.6f, max diff %g (%zu differing)\n",
         "chain changes",
-        chains.samples,
-        chains.max
+        (cxx > 0 && cyy > 0) ? cxy / std::sqrt(cxx * cyy) : 1.0,
+        (cxx > 0 && cyy > 0) ? 10.0 * std::log10(cxx / cyy) : 0.0,
+        ccount ? std::sqrt(cerr2 / double(ccount)) : 0.0,
+        chains.max,
+        chains.samples
     );
 }
 
@@ -792,6 +849,8 @@ int main(int argc, char** argv) {
                   "1 voice MP3 + effects",
                   "1 voice, channel stage 4096"})
                 if (std::string(w.name) == name) {
+                    bool const isIdle = !w.voices && !w.effects && !w.groupStage;
+                    uint64_t const blocksPerSecond = blockRate / blockFrames;
                     auto const r = bench::threads(w, seconds, false);
                     check(r.synchronized, "cpu: sender synchronizes");
                     check(!w.voices || r.decoded, "cpu: music workloads decode their song");
@@ -800,11 +859,19 @@ int main(int argc, char** argv) {
                         "cpu: music workloads reach OBS as sound"
                     );
                     check(!r.misses && !r.lateFrames, "cpu: no missed blocks or late effects frames");
-                    check(
-                        r.blocks >= seconds * 95 && !r.gaps,
-                        "cpu: OBS gets every block, 10 ms apart, while measured"
-                    );
-                    check(r.latenessP99 < 41.5, "cpu: blocks reach OBS on the 40 ms timeline");
+                    if (isIdle) {
+                        check(
+                            r.blocks <= seconds + 2,
+                            "cpu: idle source emits only 1 Hz silent heartbeats"
+                        );
+                    }
+                    else {
+                        check(
+                            r.blocks >= seconds * blocksPerSecond * 95 / 100 && !r.gaps,
+                            "cpu: OBS gets every block, 20 ms apart, while measured"
+                        );
+                        check(r.latenessP99 < 41.5, "cpu: blocks reach OBS on the 40 ms timeline");
+                    }
                     total += r.cpuMs;
                     ++ran;
                 }

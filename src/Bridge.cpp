@@ -1,6 +1,7 @@
 #include "Bridge.hpp"
 #include "LinkKey.hpp"
 #include "MonotonicClock.hpp"
+#include "ShmLink.hpp"
 #include "Utf8.hpp"
 #include <cstring>
 #include <algorithm>
@@ -48,30 +49,26 @@ Bridge::~Bridge() {
     shutdown();
 }
 
-void Bridge::shutdown() {
+void Bridge::stopUdpThreads() {
     stop = true;
     if (sender.joinable()) {
         ready.release();
         sender.join();
     }
     if (worker.joinable()) worker.join();
-    if (socket != BAD_SOCKET) closeSocket(socket);
-    socket = BAD_SOCKET;
+    udpThreadsRunning = false;
 }
 
-bool Bridge::start() {
-    if (socket != BAD_SOCKET) return true;
-    socket = openLoopbackSocket();
+void Bridge::shutdown() {
+    stopUdpThreads();
+    if (socket != BAD_SOCKET) closeSocket(socket);
+    socket = BAD_SOCKET;
+    usingShm = false;
+}
+
+bool Bridge::startUdpThreads() {
+    if (udpThreadsRunning) return true;
     if (socket == BAD_SOCKET) return false;
-    if (!writeLinkKey(processLinkKey())) {
-#if __has_include(<Geode/Geode.hpp>)
-        geode::log::error("OBS Jukebox could not write its link key, so OBS will ignore the game");
-#else
-        std::fprintf(
-            stderr, "OBS Jukebox could not write its link key, so OBS will ignore the game\n"
-        );
-#endif
-    }
     // A restarted bridge must not see packets or permits from the stopped sender.
     while (ready.try_acquire()) {}
     read = 0;
@@ -117,7 +114,7 @@ bool Bridge::start() {
         sender = std::thread([this] {
             sockaddr_in address{};
             address.sin_family = AF_INET;
-            address.sin_port = htons(receiverPort());
+            address.sin_port = htons(static_cast<uint16_t>(receiverPort()));
             address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             for (;;) {
                 ready.acquire();
@@ -141,20 +138,42 @@ bool Bridge::start() {
         });
     }
     catch (...) {
+        stopUdpThreads();
+        return false;
+    }
+    udpThreadsRunning = true;
+    return true;
+}
+
+bool Bridge::start() {
+    if (usingShm || socket != BAD_SOCKET) return true;
+    if (!writeLinkKey(processLinkKey())) {
+#if __has_include(<Geode/Geode.hpp>)
+        geode::log::error("OBS Jukebox could not write its link key, so OBS will ignore the game");
+#else
+        std::fprintf(
+            stderr, "OBS Jukebox could not write its link key, so OBS will ignore the game\n"
+        );
+#endif
+    }
+    lastAckSeq = 0;
+    lastAckTimeNs = 0;
+    lastBeaconNs = 0;
+#ifndef OBS_JUKEBOX_TEST_FORCE_BRIDGE_UDP
+    usingShm = shm::shmLink().open(receiverPort());
+#endif
+    socket = openLoopbackSocket();
+    if (usingShm) return true;
+    if (socket == BAD_SOCKET) return false;
+    if (!startUdpThreads()) {
         shutdown();
         return false;
     }
     return true;
 }
 
-void Bridge::publish(Snapshot const& s) {
-    if (socket == BAD_SOCKET) return;
+void Bridge::buildPacket(Snapshot const& s, SongLinkPacket& p) {
     auto const timestamp = s.timestamp ? s.timestamp : monotonicNowNs();
-    auto w = write.load(std::memory_order_relaxed);
-    // A dropped stop is never sent again, so a full ring waits for the sender.
-    while (w - read.load(std::memory_order_acquire) >= queueCapacity)
-        std::this_thread::yield();
-    auto& p = *std::construct_at(&queue[w % queueCapacity]);
     p.flags = (s.enabled ? 1 : 0) | (s.playing ? 2 : 0) | (s.looping ? 4 : 0);
     p.epoch = s.epoch;
     p.attempt = s.attempt;
@@ -214,11 +233,113 @@ void Bridge::publish(Snapshot const& s) {
         }
 #endif
     }
+}
+
+void Bridge::enqueueUdp(SongLinkPacket const& packet) {
+    if (!udpThreadsRunning) return;
+    auto w = write.load(std::memory_order_relaxed);
+    while (w - read.load(std::memory_order_acquire) >= queueCapacity)
+        std::this_thread::yield();
+    queue[w % queueCapacity] = packet;
+    write.store(w + 1, std::memory_order_release);
+    ready.release();
+}
+
+void Bridge::checkLegacyUdpBeacon(SongLinkPacket const& packet, uint64_t now) {
+    if (socket == BAD_SOCKET) return;
+    for (int i = 0; i < 8; ++i) {
+        ClockSyncPacket probe{};
+        sockaddr_in peer{};
+#ifdef _WIN32
+        int length = sizeof(peer);
+#else
+        socklen_t length = sizeof(peer);
+#endif
+        auto size = recvfrom(
+            socket,
+            reinterpret_cast<char*>(&probe),
+            sizeof(probe),
+            0,
+            reinterpret_cast<sockaddr*>(&peer),
+            &length
+        );
+        if (size <= 0) break;
+        auto received = monotonicNowNs();
+        if (answersProbe(probe, long(size), peer)) {
+            probe.kind = 2;
+            probe.t2 = received;
+            probe.t3 = monotonicNowNs();
+            signPacket(processLinkKey(), probe);
+            sendto(
+                socket,
+                reinterpret_cast<char const*>(&probe),
+                sizeof(probe),
+                0,
+                reinterpret_cast<sockaddr*>(&peer),
+                length
+            );
+            if (startUdpThreads()) {
+                shm::shmLink().setUdpFallback(true);
+                enqueueUdp(packet);
+            }
+            return;
+        }
+    }
+    if (lastBeaconNs && now > lastBeaconNs && now - lastBeaconNs < 1000000000ULL) return;
+    lastBeaconNs = now;
+    SongLinkPacket beacon = packet;
+    signPacket(processLinkKey(), beacon);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(receiverPort()));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(
+        socket,
+        reinterpret_cast<char const*>(&beacon),
+        sizeof(beacon),
+        0,
+        reinterpret_cast<sockaddr*>(&address),
+        sizeof(address)
+    );
+}
+
+void Bridge::publish(Snapshot const& s) {
+    if (!usingShm && socket == BAD_SOCKET) return;
+    if (usingShm) {
+        SongLinkPacket p{};
+        buildPacket(s, p);
+        uint64_t const written = shm::shmLink().pushSong(p);
+        uint64_t const now = p.timestamp;
+        uint64_t const ack = shm::shmLink().songAckSeq();
+        if (ack != lastAckSeq) {
+            lastAckSeq = ack;
+            lastAckTimeNs = now;
+            if (shm::shmLink().udpFallback()) shm::shmLink().setUdpFallback(false);
+        }
+        else if (ack > 0 && written <= ack + 32) {
+            lastAckTimeNs = now;
+        }
+        if (shm::shmLink().udpFallback()) {
+            enqueueUdp(p);
+            return;
+        }
+        if (ack == 0 ||
+            (written > ack + 32 && now > lastAckTimeNs && now - lastAckTimeNs > 2000000000ULL))
+            checkLegacyUdpBeacon(p, now);
+        return;
+    }
+    auto w = write.load(std::memory_order_relaxed);
+    // A dropped stop is never sent again, so a full ring waits for the sender.
+    while (w - read.load(std::memory_order_acquire) >= queueCapacity)
+        std::this_thread::yield();
+    auto& p = *std::construct_at(&queue[w % queueCapacity]);
+    buildPacket(s, p);
     write.store(w + 1, std::memory_order_release);
     ready.release();
 }
 
 void Bridge::flush() {
+    if (!udpThreadsRunning) return;
     while (read.load(std::memory_order_acquire) != write.load(std::memory_order_relaxed))
         std::this_thread::yield();
 }

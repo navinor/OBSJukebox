@@ -5,6 +5,7 @@
 #include "LinkKey.hpp"
 #include "LinkPacket.hpp"
 #include "MonotonicClock.hpp"
+#include "ShmLink.hpp"
 #include "TapClock.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/fmod/fmod_dsp.h>
@@ -32,8 +33,18 @@ void warnKeptTap() {
 
 struct Tap {
     static constexpr unsigned capacity = 64;
-    std::array<EffectsPacketV3, capacity> queue;
-    std::atomic<unsigned> read{0}, write{0};
+
+    struct UdpState {
+        std::array<EffectsPacketV3, capacity> queue;
+        std::atomic<unsigned> read{0}, write{0};
+        std::atomic<bool> stopping{false};
+        std::counting_semaphore<capacity + 1> ready{0};
+        std::thread worker;
+        SongSocket transport = BAD_SOCKET;
+    };
+
+    std::unique_ptr<UdpState> udp;
+    bool useShm = false;
     std::atomic<bool> enabled{true};
     // Wall time of DSP clock 0 on the effects timeline, for dating music positions.
     std::atomic<int64_t> dspClockOrigin{INT64_MIN};
@@ -42,10 +53,6 @@ struct Tap {
     FMOD::DSP* dsp = nullptr;
     FMOD::ChannelGroup* group = nullptr;
     FMOD::System* system = nullptr;
-    std::atomic<bool> stopping{false};
-    std::counting_semaphore<capacity + 1> ready{0};
-    std::thread worker;
-    SongSocket transport = BAD_SOCKET;
 
     ~Tap() {
         shutdown();
@@ -86,16 +93,18 @@ struct Tap {
             // Without the lock the DSP stays in the graph exactly as it is, passing audio through;
             // only its sender stops below. dspAlive() keeps the manager from freeing this object.
         }
-        stopping = true;
-        // Wake a worker only when one exists: a second shutdown must not add a permit, since the
-        // counting semaphore enforces its maximum as a precondition.
-        if (worker.joinable()) {
-            ready.release();
-            worker.join();
-        }
-        if (transport != BAD_SOCKET) {
-            closeSocket(transport);
-            transport = BAD_SOCKET;
+        if (udp) {
+            udp->stopping = true;
+            // Wake a worker only when one exists: a second shutdown must not add a permit, since
+            // the counting semaphore enforces its maximum as a precondition.
+            if (udp->worker.joinable()) {
+                udp->ready.release();
+                udp->worker.join();
+            }
+            if (udp->transport != BAD_SOCKET) {
+                closeSocket(udp->transport);
+                udp->transport = BAD_SOCKET;
+            }
         }
     }
 
@@ -119,15 +128,29 @@ struct Tap {
             sequence += (frames + 511) / 512;
             return;
         }
+        if (useShm) {
+            for (unsigned start = 0; start < frames; start += 512) {
+                shm::ShmEffectsPayload p{};
+                p.frames = std::min(512u, frames - start);
+                p.sequence = sequence++;
+                p.sampleRate = rate;
+                p.stream = stream;
+                p.sessionID = processSessionID();
+                p.timestamp = timestamp + framesToNs(start, rate);
+                downmixStereo(input + size_t(start) * channels, p.samples, p.frames, channels);
+                shm::shmLink().pushEffects(p);
+            }
+            return;
+        }
         unsigned pushed = 0;
         for (unsigned start = 0; start < frames; start += 512) {
-            auto w = write.load(std::memory_order_relaxed);
-            if (w - read.load(std::memory_order_acquire) >= capacity) {
+            auto w = udp->write.load(std::memory_order_relaxed);
+            if (w - udp->read.load(std::memory_order_acquire) >= capacity) {
                 // Account for dropped packets so the receiver cannot join across missing audio.
                 sequence += (frames - start + 511) / 512;
                 break;
             }
-            auto& p = queue[w % capacity];
+            auto& p = udp->queue[w % capacity];
             p.frames = std::min(512u, frames - start);
             p.sequence = sequence++;
             p.sampleRate = rate;
@@ -135,10 +158,10 @@ struct Tap {
             p.sessionID = processSessionID();
             p.timestamp = timestamp + framesToNs(start, rate);
             downmixStereo(input + size_t(start) * channels, p.samples, p.frames, channels);
-            write.store(w + 1, std::memory_order_release);
+            udp->write.store(w + 1, std::memory_order_release);
             ++pushed;
         }
-        if (pushed) ready.release(pushed);
+        if (pushed) udp->ready.release(pushed);
     }
 
     static FMOD_RESULT F_CALL render(
@@ -157,10 +180,14 @@ struct Tap {
 
     bool attach(FMODAudioEngine* engine, FMOD::ChannelGroup* group, uint32_t id) {
         if (!group || !engine->m_system) return false;
-        // The socket comes first: a tap that can't send must not sit in FMOD's graph. A failed
-        // attach destroys the Tap, which closes it.
-        transport = openLoopbackSocket();
-        if (transport == BAD_SOCKET) return false;
+        useShm = shm::shmLink().ready() && !shm::shmLink().udpFallback();
+        if (!useShm) {
+            udp = std::make_unique<UdpState>();
+            // The socket comes first: a tap that can't send must not sit in FMOD's graph. A failed
+            // attach destroys the Tap, which closes it.
+            udp->transport = openLoopbackSocket();
+            if (udp->transport == BAD_SOCKET) return false;
+        }
         this->group = group;
         system = engine->m_system;
         stream = id;
@@ -190,30 +217,31 @@ struct Tap {
             dsp = nullptr;
             return false;
         }
+        if (useShm) return true;
         // A DSP joined to the graph must find its sender, so a failed thread start fails the attach.
         try {
-            worker = std::thread([this] {
+            udp->worker = std::thread([this] {
                 sockaddr_in target{};
                 target.sin_family = AF_INET;
                 target.sin_port = htons(receiverPort());
                 target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                 for (;;) {
-                    ready.acquire();
-                    if (stopping.load(std::memory_order_acquire)) break;
-                    auto r = read.load(std::memory_order_relaxed);
-                    auto& p = queue[r % capacity];
+                    udp->ready.acquire();
+                    if (udp->stopping.load(std::memory_order_acquire)) break;
+                    auto r = udp->read.load(std::memory_order_relaxed);
+                    auto& p = udp->queue[r % capacity];
                     auto size = offsetof(EffectsPacketV3, samples) + p.frames * 2 * sizeof(float);
                     // Signed here rather than in FMOD's mixer callback, which must stay short.
                     signPacket(processLinkKey(), p, size);
                     sendto(
-                        transport,
+                        udp->transport,
                         reinterpret_cast<char const*>(&p),
                         static_cast<int>(size),
                         0,
                         reinterpret_cast<sockaddr*>(&target),
                         sizeof(target)
                     );
-                    read.store(r + 1, std::memory_order_release);
+                    udp->read.store(r + 1, std::memory_order_release);
                 }
             });
         }
@@ -238,6 +266,7 @@ void retireTap(Tap*& owned) {
     owned = nullptr;
     tap->shutdown();
     if (tap->dspAlive()) {
+        shm::shmLink().keepMapped();
         warnKeptTap();
         return;
     }
@@ -256,7 +285,9 @@ void install() {
     if (now < nextAttach) return;
     auto engine = FMODAudioEngine::get();
     if (!engine || !engine->m_globalChannel) return;
-    if (effects && effects->attachedTo(engine->m_globalChannel)) return;
+    bool const wantShm = shm::shmLink().ready() && !shm::shmLink().udpFallback();
+    if (effects && effects->attachedTo(engine->m_globalChannel) && effects->useShm == wantShm)
+        return;
     retireTap(effects);
     retireTap(reference);
     auto* tap = new Tap();

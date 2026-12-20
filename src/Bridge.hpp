@@ -38,12 +38,21 @@ struct Snapshot {
 class Bridge {
     static constexpr unsigned queueCapacity = 128;
     SongSocket socket = BAD_SOCKET;
+    bool usingShm = false;
+    bool udpThreadsRunning = false;
+    uint64_t lastAckSeq = 0, lastAckTimeNs = 0, lastBeaconNs = 0;
     std::atomic<bool> stop{false};
     std::thread worker, sender;
     std::vector<SongLinkPacket> queue = std::vector<SongLinkPacket>(queueCapacity);
     std::atomic<unsigned> read{0}, write{0};
     std::counting_semaphore<queueCapacity + 1> ready{0};
     bool longPathLogged = false, invalidPathLogged = false;
+
+    void buildPacket(Snapshot const& snapshot, SongLinkPacket& p);
+    void enqueueUdp(SongLinkPacket const& p);
+    bool startUdpThreads();
+    void stopUdpThreads();
+    void checkLegacyUdpBeacon(SongLinkPacket const& p, uint64_t now);
 
 public:
     ~Bridge();

@@ -29,6 +29,15 @@ public:
         bestAt = 0;
     }
 
+    void setIdentity() {
+        offset = 0;
+        targetOffset = 0;
+        adjustmentAt = 0;
+        bestRTT = 0;
+        bestAt = 0;
+        ready = true;
+    }
+
     bool observe(ClockSyncPacket const& p, uint64_t t4, bool& changed) {
         changed = false;
         if (p.t3 < p.t2 || t4 < p.t1 || t4 - p.t1 > 100000000 || p.t3 - p.t2 > t4 - p.t1 ||

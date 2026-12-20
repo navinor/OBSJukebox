@@ -1,5 +1,6 @@
 #include "../src/LinkKey.hpp"
 #include "../src/LinkPacket.hpp"
+#include "../src/ShmLink.hpp"
 #include "../src/Socket.hpp"
 #include "../src/Utf8.hpp"
 #include "Decoder.hpp"
@@ -28,6 +29,7 @@
 #include <vector>
 #ifdef __APPLE__
     #include <pthread/qos.h>
+    #include <sys/event.h>
 #endif
 #ifdef _WIN32
     #include <windows.h>
@@ -247,7 +249,7 @@ static uint64_t since(uint64_t t, uint64_t now) {
 }
 
 // OBS takes audio in 10 ms blocks of 480 stereo frames at 48 kHz.
-constexpr size_t blockFrames = 480;
+constexpr size_t blockFrames = 960;
 constexpr uint32_t blockRate = 48000;
 using AudioBlock = std::array<float, blockFrames * 2>;
 
@@ -580,6 +582,20 @@ class Receiver {
     std::atomic<bool> globalNonEmpty{false};
     std::atomic<uint64_t> globalStagedUntilNs{0};
     std::atomic<bool> hasEffectsPackets{false};
+    std::mutex outputWakeMutex;
+    std::condition_variable outputWakeCv;
+    std::atomic<uint32_t> outputSleepers{0};
+    separate_song::shm::ShmConsumer shm;
+    bool sessionIsShm = false;
+#ifdef _WIN32
+    HANDLE stopEvent = nullptr;
+    WSAEVENT udpEvent = WSA_INVALID_EVENT;
+#elif defined(__APPLE__)
+    int kq = -1;
+    int stopPipe[2]{-1, -1};
+#else
+    int stopPipe[2]{-1, -1};
+#endif
     LinkClock clock;
     uint64_t session = 0, lastProbe = 0, lastSongReceived = 0, lastOldModPacket = 0,
              lastNewModPacket = 0, lastUnverifiedPacket = 0, lastLoggedOld = 0, lastLoggedNew = 0,
@@ -654,9 +670,11 @@ class Receiver {
         hasEffectsPackets.store(false, std::memory_order_release);
     }
 
-    void resetSession(uint64_t id) {
+    void resetSession(uint64_t id, bool fromShm = false) {
         session = id;
-        clock.reset();
+        sessionIsShm = fromShm;
+        if (fromShm) clock.setIdentity();
+        else clock.reset();
         pending.clear();
         pendingEffects.clear();
         probes.clear();
@@ -707,7 +725,7 @@ class Receiver {
     }
 
     void probe(uint64_t now) {
-        if (!session || !lastSongReceived || now - lastProbe < 250000000 ||
+        if (sessionIsShm || !session || !lastSongReceived || now - lastProbe < 250000000 ||
             now - lastSongReceived > probeTimeoutNs)
             return;
         ClockSyncPacket p;
@@ -718,6 +736,7 @@ class Receiver {
         while (probes.size() > probeLimit)
             probes.pop_front();
         lastProbe = now;
+        if (sock == BAD_SOCKET) return;
         sendto(
             sock,
             reinterpret_cast<char const*>(&p),
@@ -728,9 +747,24 @@ class Receiver {
         );
     }
 
+    int waitTimeoutMs(uint64_t now) const {
+        if (sessionIsShm || sock == BAD_SOCKET || !session || !lastSongReceived ||
+            now - lastSongReceived > probeTimeoutNs)
+            return -1;
+        uint64_t const nextAt = lastProbe ? lastProbe + 250000000ULL : now;
+        if (now >= nextAt) return 1;
+        uint64_t const remaining = (nextAt - now + 999999ULL) / 1000000ULL;
+        return int(std::clamp<uint64_t>(remaining, 1, 250));
+    }
+
+    void noteHeard(uint64_t now) {
+        lastHeard.store(now, std::memory_order_seq_cst);
+        if (outputSleepers.load(std::memory_order_seq_cst) != 0) wakeOutput();
+    }
+
     void handle(unsigned char const* data, size_t size, sockaddr_in const& from, uint64_t now) {
         if (size < 8) return;
-        lastHeard = now;
+        noteHeard(now);
         if (!memcmp(data, "GDCLK1\0", 8)) handleClockReply(data, size, from, now);
         else if (fromOlderMod(data, size)) {
             std::lock_guard lock(mutex);
@@ -772,7 +806,7 @@ class Receiver {
     }
 
     void handleClockReply(unsigned char const* data, size_t size, sockaddr_in const& from, uint64_t now) {
-        if (size != sizeof(ClockSyncPacket)) return;
+        if (sessionIsShm || size != sizeof(ClockSyncPacket)) return;
         ClockSyncPacket p;
         memcpy(&p, data, sizeof(p));
         auto found = std::find(probes.begin(), probes.end(), p.t1);
@@ -822,7 +856,8 @@ class Receiver {
         // session costs no HMAC over its 4 KB.
         auto const packetSession =
             readWireField<uint64_t>(data, offsetof(EffectsPacketV3, sessionID));
-        if (!session || packetSession != session || !signedEffectsWire(sessionKey, data, size))
+        if (!session || sessionIsShm || packetSession != session ||
+            !signedEffectsWire(sessionKey, data, size))
             return;
         unsigned char const* sampleBytes = data + header;
         for (unsigned i = 0; i < frames * 2; ++i) {
@@ -873,14 +908,15 @@ class Receiver {
             prealloc = std::make_unique<PlaybackRing::Storage>();
         std::lock_guard lock(mutex);
         if (prealloc) playback[p.channelID + 1].adopt(std::move(prealloc));
-        if (session != p.sessionID || from.sin_port != peer.sin_port || key != sessionKey) {
+        if (session != p.sessionID || sessionIsShm || from.sin_port != peer.sin_port ||
+            key != sessionKey) {
             if (lastSongReceived && now - lastSongReceived <= sessionTimeoutNs) return;
             blog(
                 LOG_INFO,
                 "[OBS Jukebox] Adopting game session %llu",
                 static_cast<unsigned long long>(p.sessionID)
             );
-            resetSession(p.sessionID);
+            resetSession(p.sessionID, false);
             sessionKey = key;
             peer = from;
         }
@@ -895,6 +931,144 @@ class Receiver {
         accept(p, now);
     }
 
+    void handleShmSong(SongLinkPacket const& raw, uint64_t now) {
+        auto song = parseSongPacket(reinterpret_cast<unsigned char const*>(&raw), sizeof(raw));
+        if (!song) return;
+        noteHeard(now);
+        std::unique_ptr<PlaybackRing::Storage> prealloc;
+        if (!playback[song->channelID + 1].allocated())
+            prealloc = std::make_unique<PlaybackRing::Storage>();
+        std::vector<std::pair<int, std::unique_ptr<PlaybackRing::Storage>>> pendingPreallocs;
+        if (!sessionIsShm && session == song->sessionID) {
+            for (auto const& waiting : pending) {
+                int const idx = waiting.channelID + 1;
+                if (idx != song->channelID + 1 && !playback[idx].allocated() &&
+                    std::none_of(
+                        pendingPreallocs.begin(), pendingPreallocs.end(), [&](auto const& entry) {
+                            return entry.first == idx;
+                        }
+                    ))
+                    pendingPreallocs.emplace_back(idx, std::make_unique<PlaybackRing::Storage>());
+            }
+        }
+        std::lock_guard lock(mutex);
+        if (prealloc) playback[song->channelID + 1].adopt(std::move(prealloc));
+        for (auto& [idx, buf] : pendingPreallocs)
+            playback[idx].adopt(std::move(buf));
+        if (session != song->sessionID) {
+            if (lastSongReceived && now - lastSongReceived <= sessionTimeoutNs) return;
+            blog(
+                LOG_INFO,
+                "[OBS Jukebox] Adopting game session %llu",
+                static_cast<unsigned long long>(song->sessionID)
+            );
+            resetSession(song->sessionID, true);
+        }
+        else if (!sessionIsShm) {
+            sessionIsShm = true;
+            clock.setIdentity();
+            for (auto& waiting : pending)
+                accept(waiting, now);
+            pending.clear();
+            for (auto waiting : pendingEffects)
+                if (clock.translate(waiting.timestamp) && effectsCurrent(waiting.timestamp, now))
+                    queueEffects(waiting);
+            pendingEffects.clear();
+        }
+        lastSongReceived = now;
+        accept(*song, now);
+    }
+
+    void handleShmEffects(separate_song::shm::ShmEffectsPayload const& e, uint64_t now) {
+        if (e.frames < 1 || e.frames > 512 || e.sampleRate < 8000 || e.sampleRate > 192000 ||
+            e.stream > 1)
+            return;
+#ifndef OBS_JUKEBOX_QA
+        if (e.stream != 0) return;
+#endif
+        if (!session || !sessionIsShm || e.sessionID != session) return;
+        for (unsigned i = 0; i < e.frames * 2; ++i)
+            if (!std::isfinite(e.samples[i])) return;
+        if (!effectsCurrent(e.timestamp, now)) return;
+        noteHeard(now);
+        std::lock_guard lock(mutex);
+        lastEffectsReceived[e.stream] = now;
+        if (e.stream == 1) {
+            if (reference) {
+                EffectsPacket ref{};
+                ref.sequence = e.sequence;
+                ref.sampleRate = e.sampleRate;
+                ref.frames = e.frames;
+                ref.timestamp = e.timestamp;
+                ref.stream = e.stream;
+                std::memcpy(ref.samples, e.samples, e.frames * 2 * sizeof(float));
+                std::fwrite(&ref, sizeof(ref), 1, reference);
+                std::fflush(reference);
+            }
+            return;
+        }
+        effects.insertFromWire(
+            e.sequence,
+            e.sampleRate,
+            e.frames,
+            e.timestamp,
+            e.stream,
+            reinterpret_cast<unsigned char const*>(e.samples)
+        );
+        hasEffectsPackets.store(!effects.empty(), std::memory_order_release);
+    }
+
+    void drainShm() {
+        if (!shm.ready()) return;
+        uint32_t const version = shm.protocolVersion();
+        if (version > separate_song::shm::SHM_PROTOCOL_VERSION) {
+            uint64_t const now = os_gettime_ns();
+            noteHeard(now);
+            std::lock_guard lock(mutex);
+            if (logDue(lastLoggedNew, now))
+                blog(
+                    LOG_WARNING,
+                    "[OBS Jukebox] Ignoring packets from a newer OBS Jukebox mod; update the OBS "
+                    "plugin"
+                );
+            lastNewModPacket = now;
+            return;
+        }
+        SongLinkPacket song{};
+        bool anySong = false;
+        while (shm.popSong(song)) {
+            handleShmSong(song, os_gettime_ns());
+            anySong = true;
+        }
+        if (anySong) shm.acknowledgeSongs();
+        separate_song::shm::ShmEffectsPayload effect{};
+        while (shm.popEffects(effect))
+            handleShmEffects(effect, os_gettime_ns());
+    }
+
+    void drainUdp(std::array<unsigned char, sizeof(EffectsPacketV3) + 1>& buffer) {
+        if (sock == BAD_SOCKET) return;
+        for (;;) {
+            sockaddr_in from{};
+#ifdef _WIN32
+            int length = sizeof(from);
+#else
+            socklen_t length = sizeof(from);
+#endif
+            auto const size = recvfrom(
+                sock,
+                reinterpret_cast<char*>(buffer.data()),
+                static_cast<int>(buffer.size()),
+                0,
+                reinterpret_cast<sockaddr*>(&from),
+                &length
+            );
+            if (size <= 0) break;
+            if (from.sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+                handle(buffer.data(), size_t(size), from, os_gettime_ns());
+        }
+    }
+
 public:
 #ifdef OBS_JUKEBOX_QA
     // The audio tests run a receiver without its socket or thread, feeding packets on simulated
@@ -907,72 +1081,179 @@ public:
     explicit Receiver(Offline) {}
 #endif
     Receiver() {
-        if (!socketsReady()) return;
-        sock = socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<uint16_t>(receiverPort()));
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (sock == BAD_SOCKET || bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            if (sock != BAD_SOCKET) closeSocket(sock);
-            sock = BAD_SOCKET;
+        if (socketsReady()) {
+            sock = socket(AF_INET, SOCK_DGRAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(receiverPort()));
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (sock == BAD_SOCKET ||
+                bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                if (sock != BAD_SOCKET) closeSocket(sock);
+                sock = BAD_SOCKET;
+            }
+            else {
+                nonblocking(sock);
+                // Probes go to the mod's port, which dies when GD exits; don't surface that as an
+                // error.
+                ignoreConnReset(sock);
+                int receiveBuffer = 1024 * 1024;
+                setsockopt(
+                    sock,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    reinterpret_cast<char const*>(&receiveBuffer),
+                    sizeof(receiveBuffer)
+                );
+            }
+        }
+        shm.open(receiverPort());
+        if (!shm.ready() && sock == BAD_SOCKET) {
             blog(LOG_ERROR, "[OBS Jukebox] Could not bind local game link on port %d", receiverPort());
             return;
         }
-        bool const timed = receiveTimeout(sock, 50);
-        if (!timed) nonblocking(sock);
-        // Probes go to the mod's port, which dies when GD exits; don't surface that as an error.
-        ignoreConnReset(sock);
-        int receiveBuffer = 1024 * 1024;
-        setsockopt(
-            sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char const*>(&receiveBuffer), sizeof(receiveBuffer)
-        );
 #ifdef OBS_JUKEBOX_QA
         if (auto path = std::getenv("SEPARATE_SONG_REFERENCE_FILE"))
             reference = std::fopen(path, "wb");
 #endif
-        worker = std::thread([this, timed] {
-            std::array<unsigned char, sizeof(EffectsPacketV3) + 1> buffer;
-            while (!stop) {
-                sockaddr_in from{};
 #ifdef _WIN32
-                int length = sizeof(from);
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (sock != BAD_SOCKET) {
+            udpEvent = WSACreateEvent();
+            if (udpEvent != WSA_INVALID_EVENT && WSAEventSelect(sock, udpEvent, FD_READ) != 0) {
+                WSACloseEvent(udpEvent);
+                udpEvent = WSA_INVALID_EVENT;
+            }
+        }
 #else
-                socklen_t length = sizeof(from);
+        if (::pipe(stopPipe) == 0) {
+            for (int fd : stopPipe) {
+                ::fcntl(fd, F_SETFL, O_NONBLOCK);
+                ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+    #ifdef __APPLE__
+        kq = ::kqueue();
+        if (kq >= 0) {
+            ::fcntl(kq, F_SETFD, FD_CLOEXEC);
+            struct kevent changes[3]{};
+            int n = 0;
+            if (stopPipe[0] >= 0)
+                EV_SET(&changes[n++], stopPipe[0], EVFILT_READ, EV_ADD, 0, 0, nullptr);
+            if (sock != BAD_SOCKET) EV_SET(&changes[n++], sock, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+            if (shm.ready() && shm.doorbellHandle() >= 0)
+                EV_SET(&changes[n++], shm.doorbellHandle(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+            if (n > 0) (void)::kevent(kq, changes, n, nullptr, 0, nullptr);
+        }
+    #endif
 #endif
-                auto const size = recvfrom(
-                    sock,
-                    reinterpret_cast<char*>(buffer.data()),
-                    static_cast<int>(buffer.size()),
-                    0,
-                    reinterpret_cast<sockaddr*>(&from),
-                    &length
-                );
-                bool const timedOut = size <= 0 && timed && receiveTimedOut();
-                auto now = os_gettime_ns();
+        worker = std::thread([this] {
+            std::array<unsigned char, sizeof(EffectsPacketV3) + 1> buffer;
+            while (!stop.load(std::memory_order_acquire)) {
+#ifdef __APPLE__
+                if (shm.ready()) shm.drainDoorbell();
+#endif
+                drainShm();
+                drainUdp(buffer);
+                auto const now = os_gettime_ns();
                 probe(now);
-                if (size <= 0) {
-                    if (!timedOut) waitSocketReadable(sock, 50);
-                    continue;
+                if (stop.load(std::memory_order_acquire)) break;
+                if (shm.ready()) {
+                    shm.markSleeping();
+                    if (shm.hasPending()) {
+                        shm.clearSleeping();
+                        continue;
+                    }
                 }
-                if (from.sin_addr.s_addr == htonl(INADDR_LOOPBACK))
-                    handle(buffer.data(), size_t(size), from, now);
+                int const ms = waitTimeoutMs(now);
+#ifdef _WIN32
+                HANDLE handles[3];
+                DWORD count = 0;
+                if (stopEvent) handles[count++] = stopEvent;
+                if (shm.ready() && shm.wakeHandle()) handles[count++] = shm.wakeHandle();
+                if (udpEvent != WSA_INVALID_EVENT) handles[count++] = udpEvent;
+                if (count > 0)
+                    WaitForMultipleObjects(count, handles, FALSE, ms < 0 ? INFINITE : DWORD(ms));
+                else std::this_thread::sleep_for(std::chrono::milliseconds(ms < 0 ? 50 : ms));
+                if (shm.ready()) shm.clearSleeping();
+                if (udpEvent != WSA_INVALID_EVENT) {
+                    WSANETWORKEVENTS events{};
+                    WSAEnumNetworkEvents(sock, udpEvent, &events);
+                }
+#elif defined(__APPLE__)
+                if (kq >= 0) {
+                    struct kevent readyEvents[4];
+                    timespec ts{};
+                    timespec const* timeout = nullptr;
+                    if (ms >= 0) {
+                        ts.tv_sec = ms / 1000;
+                        ts.tv_nsec = (ms % 1000) * 1000000L;
+                        timeout = &ts;
+                    }
+                    (void)::kevent(kq, nullptr, 0, readyEvents, 4, timeout);
+                }
+                else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms < 0 ? 50 : ms));
+                }
+                if (shm.ready()) shm.clearSleeping();
+#else
+                pollfd fds[2]{};
+                nfds_t count = 0;
+                if (stopPipe[0] >= 0) fds[count++] = {stopPipe[0], POLLIN, 0};
+                if (sock != BAD_SOCKET) fds[count++] = {sock, POLLIN, 0};
+                if (count > 0) (void)::poll(fds, count, ms);
+                else std::this_thread::sleep_for(std::chrono::milliseconds(ms < 0 ? 50 : ms));
+#endif
             }
         });
     }
 
     ~Receiver() {
-        stop = true;
+        stop.store(true, std::memory_order_release);
+#ifdef _WIN32
+        if (stopEvent) SetEvent(stopEvent);
+#else
+        if (stopPipe[1] >= 0) {
+            uint8_t byte = 1;
+            [[maybe_unused]] auto written = ::write(stopPipe[1], &byte, 1);
+        }
+#endif
         if (worker.joinable()) worker.join();
         if (reference) std::fclose(reference);
+        shm.close();
+#ifdef _WIN32
+        if (udpEvent != WSA_INVALID_EVENT) WSACloseEvent(udpEvent);
+        if (stopEvent) CloseHandle(stopEvent);
+#else
+    #ifdef __APPLE__
+        if (kq >= 0) ::close(kq);
+    #endif
+        if (stopPipe[0] >= 0) ::close(stopPipe[0]);
+        if (stopPipe[1] >= 0) ::close(stopPipe[1]);
+#endif
         if (sock != BAD_SOCKET) closeSocket(sock);
     }
 
     bool available() const {
-        return sock != BAD_SOCKET;
+        return shm.ready() || sock != BAD_SOCKET;
     }
 
     std::atomic<uint64_t> lastHeard{0};
+
+    void wakeOutput() {
+        { std::lock_guard lock(outputWakeMutex); }
+        outputWakeCv.notify_all();
+    }
+
+    template <class WakeCondition>
+    void waitOutputIdle(std::chrono::milliseconds timeout, WakeCondition wakeCondition) {
+        outputSleepers.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::unique_lock lock(outputWakeMutex);
+            outputWakeCv.wait_for(lock, timeout, wakeCondition);
+        }
+        outputSleepers.fetch_sub(1, std::memory_order_release);
+    }
 
     bool oldModSending(uint64_t now) {
         std::lock_guard lock(mutex);
@@ -1066,24 +1347,39 @@ public:
                         2.0 / p.sampleRate)
                     next = &after;
             }
-            double const delta = (double(start) - double(p.timestamp)) / 1e9;
+            int64_t const startDiffNs = int64_t(start) - int64_t(p.timestamp);
+            int64_t const startDiffThirdNs = startDiffNs * 3;
+            constexpr int64_t frameThirdNs = 62500;
+            static_assert(blockRate == 48000);
+            auto frameBeforeEnd = [&](size_t i) {
+                if (next) {
+                    int64_t const nextDiffThirdNs = (int64_t(start) - int64_t(next->timestamp)) * 3;
+                    return nextDiffThirdNs + int64_t(i) * frameThirdNs < 0;
+                }
+                int64_t const offThirdNs = startDiffThirdNs + int64_t(i) * frameThirdNs;
+                if (offThirdNs < 0) return true;
+                return offThirdNs * int64_t(p.sampleRate) < int64_t(p.frames) * 3000000000LL;
+            };
+            double const delta = double(startDiffNs) / 1e9;
             double const lastTime = double(p.frames - 1) / p.sampleRate;
             double const length =
-                next ? (double(next->timestamp) - double(p.timestamp)) / 1e9 : duration;
-            if (delta >= length || delta + double(frames) / blockRate < 0) continue;
-            size_t iBegin =
-                delta >= 0 ? size_t(0) : std::min(frames, size_t(std::ceil(-delta * blockRate)));
-            while (iBegin > 0 && delta + double(iBegin - 1) / blockRate >= 0)
+                next ? double(int64_t(next->timestamp) - int64_t(p.timestamp)) / 1e9 : duration;
+            if (!frameBeforeEnd(0) || startDiffThirdNs + int64_t(frames - 1) * frameThirdNs < 0)
+                continue;
+            size_t iBegin = startDiffThirdNs >= 0 ?
+                size_t(0) :
+                std::min(frames, size_t((-startDiffThirdNs + frameThirdNs - 1) / frameThirdNs));
+            while (iBegin > 0 && startDiffThirdNs + int64_t(iBegin - 1) * frameThirdNs >= 0)
                 --iBegin;
-            while (iBegin < frames && delta + double(iBegin) / blockRate < 0)
+            while (iBegin < frames && startDiffThirdNs + int64_t(iBegin) * frameThirdNs < 0)
                 ++iBegin;
             double const endEst = (length - delta) * blockRate;
             size_t iEnd = endEst <= 0    ? size_t(0) :
                 endEst >= double(frames) ? frames :
                                            size_t(std::ceil(endEst));
-            while (iEnd > iBegin && delta + double(iEnd - 1) / blockRate >= length)
+            while (iEnd > iBegin && !frameBeforeEnd(iEnd - 1))
                 --iEnd;
-            while (iEnd < frames && delta + double(iEnd) / blockRate < length)
+            while (iEnd < frames && frameBeforeEnd(iEnd))
                 ++iEnd;
             if (iBegin >= iEnd) continue;
             double const sr = double(p.sampleRate);
@@ -1596,16 +1892,30 @@ struct SongSource {
                 ++testVoiceCount;
 #endif
             }
-            auto& v = *voices[channel];
+            auto* vp = voices[channel].get();
             forEachRun(window, timestamp, [&](SongLinkPacket const& p, size_t first, size_t end) {
                 size_t stale = stalled ?
                     end :
                     std::clamp(frameAt(timestamp, p.timestamp + staleNs), first, end);
                 auto renderPart = [&](size_t from, size_t to, bool live) {
+                    uint64_t const partTime = frameTime(timestamp, from);
+                    if (live && !stalled && vp->lastUsed && partTime > vp->lastUsed + staleNs) {
+                        voices[channel] = std::make_unique<Voice>();
+                        vp = voices[channel].get();
+#ifdef OBS_JUKEBOX_QA
+                        ++testVoiceCount;
+#endif
+                    }
                     size_t const frames = to - from;
-                    renderVoice(v, p, frames, frameTime(timestamp, from), live, decoderError);
+                    renderVoice(*vp, p, frames, partTime, live, decoderError);
                     processStages(
-                        v.chain, v.chainSession, p.sessionID, voiceAudio.data(), frames, p.stages, p.stageCount
+                        vp->chain,
+                        vp->chainSession,
+                        p.sessionID,
+                        voiceAudio.data(),
+                        frames,
+                        p.stages,
+                        p.stageCount
                     );
                     float* bus = (p.flags & 8) ? excluded.data() : eligible.data();
                     for (size_t j = 0; j < frames * 2; ++j)
@@ -1646,9 +1956,13 @@ struct SongSource {
     // A worker's loop: renders consecutive blocks into `queue`, at most `lead` blocks ahead of the
     // output. Whenever they stop following the output, `reset` discards what the stages hold.
     template <class Render, class Reset, class Needed>
-    void produceBlocks(BlockQueue& queue, uint64_t lead, Render render, Reset reset, Needed needed) {
+    void produceBlocks(
+        BlockQueue& queue, uint64_t lead, uint64_t readyAfterNs, Render render, Reset reset,
+        Needed needed
+    ) {
         uint64_t timestamp = wantedTimestamp.load(), generation = outputGeneration.load();
         bool wasActive = false, resumed = false;
+        BlockTimer timer;
         while (!stop) {
             if (!needed()) {
                 std::unique_lock lock(queue.mutex);
@@ -1681,6 +1995,16 @@ struct SongSource {
                 });
                 continue;
             }
+            if (readyAfterNs) {
+                uint64_t const nowNs = os_gettime_ns();
+                uint64_t const readyAt = timestamp + readyAfterNs;
+                if (nowNs < readyAt) {
+                    timer.sleepUntil(Clock::now() + std::chrono::nanoseconds(readyAt - nowNs));
+                    if (stop) break;
+                    if (outputGeneration.load() != generation || active.load() != nowActive)
+                        continue;
+                }
+            }
             AudioBlock audio{};
             render(timestamp, audio);
             if (!queue.push(timestamp, audio, generation, wantedTimestamp.load())) reset();
@@ -1693,7 +2017,8 @@ struct SongSource {
         AudioThreadScheduling const scheduling;
         produceBlocks(
             musicBlocks,
-            2,
+            0,
+            0,
             [&](uint64_t t, AudioBlock& audio) {
                 renderMusic(t, audio, os_gettime_ns());
             },
@@ -1715,7 +2040,8 @@ struct SongSource {
         AudioThreadScheduling const scheduling;
         produceBlocks(
             effectsBlocks,
-            1,
+            0,
+            bufferingNs - 10000000ULL,
             [&](uint64_t t, AudioBlock& audio) {
                 if (active) renderEffects(t, audio);
             },
@@ -1729,11 +2055,18 @@ struct SongSource {
     }
 
     bool musicNeeded(uint64_t now) const {
-        return hasVoices || since(linkReceiver->lastHeard, now) <= 2100000000ULL;
+        return hasVoices ||
+            since(linkReceiver->lastHeard.load(std::memory_order_acquire), now) <= 2100000000ULL;
     }
 
     bool effectsNeeded() const {
         return active && linkReceiver->globalPacketFrom(wantedTimestamp.load(), !effectsChainBusy);
+    }
+
+    bool outputIdle(uint64_t now, uint64_t startTime) const {
+        return !hasVoices && !effectsChainBusy &&
+            since(linkReceiver->lastHeard.load(std::memory_order_seq_cst), now) > 2100000000ULL &&
+            since(startTime, now) > 500000000ULL;
     }
 
     // Adds the game's effects for each run of the global window. Volume, enabled flag and stages
@@ -1860,7 +2193,8 @@ struct SongSource {
 
     void run() {
         AudioThreadScheduling const scheduling;
-        uint64_t timestamp = os_gettime_ns() - bufferingNs + blockNs;
+        uint64_t const startTime = os_gettime_ns();
+        uint64_t timestamp = startTime - bufferingNs + blockNs;
         wantedTimestamp = timestamp;
         // Stopping ends any started worker's loop promptly, so joining is short.
         try {
@@ -1887,7 +2221,71 @@ struct SongSource {
 #endif
         auto next = Clock::now() + std::chrono::nanoseconds(blockNs);
         BlockTimer timer;
+        uint64_t lastEmittedTs = 0;
         while (!stop) {
+            if (outputIdle(os_gettime_ns(), startTime)) {
+                musicWasNeeded = false;
+                linkReceiver->waitOutputIdle(std::chrono::milliseconds(1000), [&] {
+                    return stop.load() || !outputIdle(os_gettime_ns(), startTime);
+                });
+                if (stop) break;
+                uint64_t const wokeNow = os_gettime_ns();
+                if (outputIdle(wokeNow, startTime)) {
+                    AudioBlock silence{};
+                    uint64_t const hbTs = wokeNow - bufferingNs;
+                    obs_source_audio block{};
+                    block.data[0] = reinterpret_cast<uint8_t const*>(silence.data());
+                    block.frames = blockFrames;
+                    block.speakers = SPEAKERS_STEREO;
+                    block.format = AUDIO_FORMAT_FLOAT;
+                    block.samples_per_sec = blockRate;
+                    block.timestamp = hbTs;
+                    obs_source_output_audio(source, &block);
+                    lastEmittedTs = hbTs;
+                    continue;
+                }
+                auto const resumeClock = Clock::now();
+                uint64_t const targetTs = wokeNow - bufferingNs + blockNs;
+                uint64_t const prevEnd = lastEmittedTs ? lastEmittedTs + blockNs : 0;
+                if (prevEnd && targetTs > prevEnd && targetTs - prevEnd < 80000000ULL) {
+                    uint64_t const bridgeFrames =
+                        ((targetTs - prevEnd) * blockRate + 500000000ULL) / 1000000000ULL;
+                    if (bridgeFrames > 0) {
+                        AudioBlock silence{};
+                        uint64_t bridgeTs = prevEnd;
+                        uint64_t left = bridgeFrames;
+                        while (left > 0) {
+                            uint32_t const n = uint32_t(std::min<uint64_t>(left, blockFrames));
+                            obs_source_audio block{};
+                            block.data[0] = reinterpret_cast<uint8_t const*>(silence.data());
+                            block.frames = n;
+                            block.speakers = SPEAKERS_STEREO;
+                            block.format = AUDIO_FORMAT_FLOAT;
+                            block.samples_per_sec = blockRate;
+                            block.timestamp = bridgeTs;
+                            obs_source_output_audio(source, &block);
+                            bridgeTs += uint64_t(n) * 1000000000ULL / blockRate;
+                            left -= n;
+                        }
+                        timestamp = bridgeTs;
+                    }
+                    else {
+                        timestamp = prevEnd;
+                    }
+                }
+                else {
+                    timestamp = targetTs;
+                }
+                next = resumeClock + std::chrono::nanoseconds(blockNs);
+                outputGeneration.fetch_add(1);
+                musicBlocks.clear();
+                effectsBlocks.clear();
+                wantedTimestamp = timestamp;
+                musicWasNeeded = musicNeeded(wokeNow);
+                if (musicWasNeeded) musicBlocks.wake();
+                if (effectsNeeded()) effectsBlocks.wake();
+                continue;
+            }
             timer.sleepUntil(next);
 #ifdef OBS_JUKEBOX_QA
             qaMax(
@@ -1920,6 +2318,7 @@ struct SongSource {
             block.samples_per_sec = blockRate;
             block.timestamp = timestamp;
             obs_source_output_audio(source, &block);
+            lastEmittedTs = timestamp;
             timestamp += blockNs;
             next += std::chrono::nanoseconds(blockNs);
             auto now = Clock::now();
@@ -1943,6 +2342,7 @@ struct SongSource {
 
     ~SongSource() {
         stop = true;
+        if (linkReceiver) linkReceiver->wakeOutput();
         musicBlocks.wake();
         effectsBlocks.wake();
         if (worker.joinable()) worker.join();

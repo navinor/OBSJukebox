@@ -22,36 +22,61 @@
 // WARRANTY OF ANY KIND. See http://www.dspguru.com/wol.htm for more information.
 
 namespace pitch_simd {
+enum class Backend {
+    Auto,
+    Portable,
+    Avx,
+    Avx2,
+    Neon
+};
+
+struct Plan {
+    size_t size = 0;
+    float const* window = nullptr;
+    float const* scaledWindow = nullptr;
+    float const* r4Cos = nullptr;
+    float const* r4Sin = nullptr;
+    float const* r4InvSin = nullptr;
+    float const* r2cCos = nullptr;
+    float const* r2cSin = nullptr;
+};
+
+struct Ops {
+    void (*forwardR2C)(
+        float const* input, float* specRe, float* specIm, float* tmpRe, float* tmpIm, Plan const& plan
+    );
+    void (*inverseC2R)(
+        float const* inRe, float const* inIm, float* re, float* im, float* tmpRe, float* tmpIm,
+        float* accumulator, Plan const& plan
+    );
+    void (*analyzeBins)(
+        float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
+        size_t magCount, size_t count
+    );
+    void (*synthesizeBins)(
+        float const* shiftedMagnitude, float const* shiftedFrequency, float* phaseSum, float* outRe,
+        float* outIm, size_t count
+    );
+    bool (*channelsIdentical)(float const* stereo, size_t frames);
+    double (*scrubAndAbsSum)(float* stereo, size_t frames, size_t channel, bool mono);
+};
+
+Backend activeBackend();
+bool hasBackend(Backend backend);
 bool available();
-bool exactFloatMath();
-// PitchShifter::butterflies for a `half` that is a multiple of 8.
-void butterflies(
-    float* lowRe, float* lowIm, float* highRe, float* highIm, size_t half, float const* cosines,
-    float const* sines
-);
-void forwardPasses(float* real, float* imaginary, size_t size, float const* cosines, float const* sines);
-void inversePasses(
-    float* real, float* imaginary, size_t size, float const* cosines, float const* inverseSines
-);
-void binFrequencies(float const* phase, float* lastPhase, float* frequency, size_t count, double expected);
-void advancePhases(float const* shiftedFrequency, float* phaseSum, size_t count, double expected);
-void magnitudes(float const* re, float const* im, float* out, size_t count);
-void arguments(float const* re, float const* im, float* out, size_t count);
-// Matches std::polar only for finite phases in [-2*pi, 2*pi].
-void polar(float const* magnitude, float const* phase, float* re, float* im, size_t count);
-}
+Ops const& opsFor(Backend backend);
+} // namespace pitch_simd
 
 class PitchShifter {
-    static constexpr size_t overlap = 4, maxFft = 4096, maxBins = maxFft / 2 + 1;
+    static constexpr size_t overlap = 4, maxFft = 4096, maxHalf = maxFft / 2, maxBins = maxHalf + 1;
     static constexpr double pi = 3.14159265358979323846;
 
     struct Tables {
         size_t size = 0, step = 0, latency = 0;
         std::vector<float> window, scaledWindow;
-        // Twiddle factors in the order each pass uses them; the pass that combines halves of
-        // `half` points starts at index half - 1.
-        std::vector<float> cosines, sines, inverseSines;
-        std::vector<size_t> reversed;
+        std::vector<float> r4Cos, r4Sin, r4InvSin;
+        std::vector<float> r2cCos, r2cSin;
+        pitch_simd::Plan plan;
     };
 
     // Built once for every size FMOD accepts; a static here is initialized once and safely shared.
@@ -61,36 +86,52 @@ class PitchShifter {
             size_t const sizes[5] = {256, 512, 1024, 2048, 4096};
             for (size_t i = 0; i < 5; ++i) {
                 size_t const size = sizes[i];
+                size_t const half = size / 2;
                 auto& t = built[i];
                 t.size = size;
                 t.step = size / overlap;
                 t.latency = size - t.step;
                 t.window.resize(size);
                 t.scaledWindow.resize(size);
-                float const scale = 2.f / float((size / 2) * overlap);
+                float const scale = 4.f / float(half * overlap);
                 for (size_t k = 0; k < size; ++k) {
-                    t.window[k] = float(.5 - .5 * std::cos(2 * pi * double(k) / double(size)));
+                    t.window[k] = float(.5 - .5 * std::cos(2. * pi * double(k) / double(size)));
                     t.scaledWindow[k] = scale * t.window[k];
                 }
-                for (size_t half = 1; half < size; half *= 2)
-                    for (size_t k = 0; k < half; ++k) {
-                        auto const twiddle = std::polar(
-                            1.f, float(-2 * pi * double(k * size / (half * 2)) / double(size))
-                        );
-                        t.cosines.push_back(twiddle.real());
-                        t.sines.push_back(twiddle.imag());
-                        t.inverseSines.push_back(std::conj(twiddle).imag());
-                    }
-                t.reversed.resize(size);
-                unsigned bits = 0;
-                while ((size_t(1) << bits) < size)
-                    ++bits;
-                for (size_t k = 0; k < size; ++k) {
-                    size_t r = 0;
-                    for (unsigned b = 0; b < bits; ++b)
-                        r |= ((k >> b) & 1) << (bits - 1 - b);
-                    t.reversed[k] = r;
+                unsigned log2Half = 0;
+                while ((size_t(1) << log2Half) < half)
+                    ++log2Half;
+                size_t s = (log2Half & 1u) ? 2 : 1;
+                for (; s < half; s *= 4) {
+                    if (s == 1) continue;
+                    size_t const nStage = s * 4;
+                    for (size_t m = 1; m <= 3; ++m)
+                        for (size_t k = 0; k < s; ++k) {
+                            double const angle = -2. * pi * double(m * k) / double(nStage);
+                            float const c = float(std::cos(angle));
+                            float const sn = float(std::sin(angle));
+                            t.r4Cos.push_back(c);
+                            t.r4Sin.push_back(sn);
+                            t.r4InvSin.push_back(-sn);
+                        }
                 }
+                t.r2cCos.resize(half / 2 + 1);
+                t.r2cSin.resize(half / 2 + 1);
+                for (size_t k = 0; k <= half / 2; ++k) {
+                    double const angle = -2. * pi * double(k) / double(size);
+                    t.r2cCos[k] = float(std::cos(angle));
+                    t.r2cSin[k] = float(std::sin(angle));
+                }
+                t.plan = {
+                    t.size,
+                    t.window.data(),
+                    t.scaledWindow.data(),
+                    t.r4Cos.data(),
+                    t.r4Sin.data(),
+                    t.r4InvSin.data(),
+                    t.r2cCos.data(),
+                    t.r2cSin.data()
+                };
             }
             return built;
         }();
@@ -106,8 +147,7 @@ class PitchShifter {
     }
 
     struct Channel {
-        std::array<float, maxFft> input{}, output{};
-        std::array<float, maxFft * 2> accumulator{};
+        std::array<float, maxFft> input{}, output{}, accumulator{};
         std::array<float, maxBins> lastPhase{}, phaseSum{};
         size_t cursor = 0;
         bool primed = false;
@@ -117,281 +157,22 @@ class PitchShifter {
     Tables const* tables = nullptr;
     std::array<Channel, 2> channels;
     bool synced = true;
-    std::array<float, maxBins> phase{}, frequency{}, shiftedMagnitude{}, shiftedFrequency{};
+    std::array<float, maxBins> frequency{}, shiftedMagnitude{}, shiftedFrequency{};
     std::array<float, maxBins> magnitude{}, polarRe{}, polarIm{};
-    std::array<float, maxFft> real{}, imaginary{};
+    std::array<float, maxBins> specRe{}, specIm{};
+    std::array<float, maxHalf> tmpRe{}, tmpIm{};
 
-    // Combines `half` pairs: low a and high b become a + bw and a - bw. Rounds as
-    // std::complex<float>: each product its own statement, so clang cannot fuse it into an FMA.
-    static void butterflies(
-        float* __restrict lowRe, float* __restrict lowIm, float* __restrict highRe,
-        float* __restrict highIm, size_t half, float const* __restrict cosines,
-        float const* __restrict sines
-    ) {
-        for (size_t k = 0; k < half; ++k) {
-            float const ac = highRe[k] * cosines[k], bd = highIm[k] * sines[k];
-            float const ad = highRe[k] * sines[k], bc = highIm[k] * cosines[k];
-            float const br = ac - bd, bi = ad + bc;
-            highRe[k] = lowRe[k] - br;
-            highIm[k] = lowIm[k] - bi;
-            lowRe[k] = lowRe[k] + br;
-            lowIm[k] = lowIm[k] + bi;
-        }
+    pitch_simd::Ops const& currentOps() const {
+        if (portableOnly) return pitch_simd::opsFor(pitch_simd::Backend::Portable);
+        return pitch_simd::opsFor(backend);
     }
 
-    // The forward FFT's last pass without the bins above N/2, which no one reads. Same operations
-    // as butterflies() for what it keeps.
-    static void lowButterflies(
-        float* __restrict lowRe, float* __restrict lowIm, float const* __restrict highRe,
-        float const* __restrict highIm, size_t half, float const* __restrict cosines,
-        float const* __restrict sines
-    ) {
-        for (size_t k = 0; k < half; ++k) {
-            float const ac = highRe[k] * cosines[k], bd = highIm[k] * sines[k];
-            float const ad = highRe[k] * sines[k], bc = highIm[k] * cosines[k];
-            float const br = ac - bd, bi = ad + bc;
-            lowRe[k] = lowRe[k] + br;
-            lowIm[k] = lowIm[k] + bi;
-        }
-    }
-
-    // The inverse FFT's last pass without imaginary parts: overlap-add reads only the real part.
-    static void realButterflies(
-        float* __restrict lowRe, float* __restrict highRe, float const* __restrict highIm,
-        size_t half, float const* __restrict cosines, float const* __restrict sines
-    ) {
-        for (size_t k = 0; k < half; ++k) {
-            float const ac = highRe[k] * cosines[k], bd = highIm[k] * sines[k];
-            float const br = ac - bd;
-            highRe[k] = lowRe[k] - br;
-            lowRe[k] = lowRe[k] + br;
-        }
-    }
-
-    // One butterfly in registers, with the same operations as butterflies().
-    static void butterfly(
-        float& lowRe, float& lowIm, float& highRe, float& highIm, float cosine, float sine
-    ) {
-        float const ac = highRe * cosine, bd = highIm * sine;
-        float const ad = highRe * sine, bc = highIm * cosine;
-        float const br = ac - bd, bi = ad + bc;
-        highRe = lowRe - br;
-        highIm = lowIm - bi;
-        lowRe = lowRe + br;
-        lowIm = lowIm + bi;
-    }
-
-    // Radix-2 FFT on a bit-reversed spectrum, unscaled when inverse as in Bernsee. The first two
-    // passes are too short to vectorize, and known +0 inputs make their products constants.
-    struct ZeroProducts {
-        float sine, cosine;
-    };
-
-    static ZeroProducts zeroProducts(float cosine, float sine) {
-        return {0.f * sine, 0.f * cosine};
-    }
-
-    static void butterflyRealInputs(
-        float& lowRe, float& lowIm, float& highRe, float& highIm, float cosine, float sine,
-        ZeroProducts zero
-    ) {
-        float const ac = highRe * cosine, ad = highRe * sine;
-        float const br = ac - zero.sine, bi = ad + zero.cosine;
-        highRe = lowRe - br;
-        highIm = 0.f - bi;
-        lowRe = lowRe + br;
-        lowIm = 0.f + bi;
-    }
-
-    static void butterflyZeroHigh(
-        float& lowRe, float& lowIm, float& highRe, float& highIm, ZeroProducts zero
-    ) {
-        float const br = zero.cosine - zero.sine, bi = zero.sine + zero.cosine;
-        highRe = lowRe - br;
-        highIm = lowIm - bi;
-        lowRe = lowRe + br;
-        lowIm = lowIm + bi;
-    }
-
-    // Pass 2 and the store, after a pass 1 that the caller does.
-    void secondPass(size_t at, float (&re)[4], float (&im)[4], std::vector<float> const& sines) {
-        auto const& cosines = tables->cosines;
-        butterfly(re[0], im[0], re[2], im[2], cosines[1], sines[1]);
-        butterfly(re[1], im[1], re[3], im[3], cosines[2], sines[2]);
-        std::copy_n(re, 4, &real[at]);
-        std::copy_n(im, 4, &imaginary[at]);
-    }
-
-    // Point k of group 4i is reversed[4i] + offsets[k], where bit reversal maps 1, 2, 3 to
-    // N/2, N/4, 3N/4.
-    std::array<size_t, 4> groupOffsets() const {
-        return {0, tables->size / 2, tables->size / 4, tables->size / 4 * 3};
-    }
-
-    void middlePasses(std::vector<float> const& sines) {
-        auto const& t = *tables;
-        for (size_t half = 4; half < t.size / 2; half *= 2)
-            for (size_t start = 0; start < t.size; start += half * 2)
-                butterflies(
-                    &real[start],
-                    &imaginary[start],
-                    &real[start + half],
-                    &imaginary[start + half],
-                    half,
-                    &t.cosines[half - 1],
-                    &sines[half - 1]
-                );
-    }
-
-    // The spectrum of the channel's windowed frame, up to bin N/2. The input is real, so every
-    // point starts with a +0 imaginary part.
-    void forwardTransform(Channel const& c) {
-        auto const& t = *tables;
-        auto const offsets = groupOffsets();
-        float const cosine = t.cosines[0], sine = t.sines[0];
-        auto const zero = zeroProducts(cosine, sine);
-        for (size_t at = 0; at < t.size; at += 4) {
-            float re[4], im[4];
-            for (size_t i = 0; i < 4; ++i) {
-                size_t const point = t.reversed[at] + offsets[i];
-                re[i] = c.input[point] * t.window[point];
-            }
-            butterflyRealInputs(re[0], im[0], re[1], im[1], cosine, sine, zero);
-            butterflyRealInputs(re[2], im[2], re[3], im[3], cosine, sine, zero);
-            secondPass(at, re, im, t.sines);
-        }
-        if (!portableOnly && pitch_simd::available()) {
-            pitch_simd::forwardPasses(
-                real.data(), imaginary.data(), t.size, t.cosines.data(), t.sines.data()
-            );
-            return;
-        }
-        middlePasses(t.sines);
-        size_t const half = t.size / 2;
-        butterfly(
-            real[0], imaginary[0], real[half], imaginary[half], t.cosines[half - 1], t.sines[half - 1]
-        );
-        lowButterflies(
-            &real[1],
-            &imaginary[1],
-            &real[half + 1],
-            &imaginary[half + 1],
-            half - 1,
-            &t.cosines[half],
-            &t.sines[half]
-        );
-    }
-
-    // The real part of the inverse FFT of bins 0..N/2 (shiftedMagnitude at phaseSum). Bins above
-    // N/2 are +0, so groups of four have only points 0 and 2 set; the first group also has N/2.
-    void inverseTransform(Channel const& c) {
-        auto const& t = *tables;
-        auto const offsets = groupOffsets();
-        size_t const bins = t.size / 2;
-        // A bin nothing was shifted into stays silent; std::polar would give it a signed zero.
-        // That only flips a zero's sign in real[]; adding it to the +0 accumulator never gives -0.
-        if (!portableOnly && pitch_simd::exactFloatMath())
-            pitch_simd::polar(
-                shiftedMagnitude.data(), c.phaseSum.data(), polarRe.data(), polarIm.data(), bins + 1
-            );
-        else
-            for (size_t k = 0; k <= bins; ++k) {
-                auto const value = shiftedMagnitude[k] == 0 ?
-                    std::complex<float>() :
-                    std::polar(shiftedMagnitude[k], c.phaseSum[k]);
-                polarRe[k] = value.real();
-                polarIm[k] = value.imag();
-            }
-        auto bin = [&](size_t k, float& re, float& im) {
-            re = polarRe[k];
-            im = polarIm[k];
-        };
-        float const cosine = t.cosines[0], sine = t.inverseSines[0];
-        auto const zero = zeroProducts(cosine, sine);
-        for (size_t at = 0; at < t.size; at += 4) {
-            float re[4] = {}, im[4] = {};
-            bin(t.reversed[at], re[0], im[0]);
-            bin(t.reversed[at] + offsets[2], re[2], im[2]);
-            if (at == 0) {
-                bin(offsets[1], re[1], im[1]);
-                butterfly(re[0], im[0], re[1], im[1], cosine, sine);
-            }
-            else {
-                butterflyZeroHigh(re[0], im[0], re[1], im[1], zero);
-            }
-            butterflyZeroHigh(re[2], im[2], re[3], im[3], zero);
-            secondPass(at, re, im, t.inverseSines);
-        }
-        if (!portableOnly && pitch_simd::available()) {
-            pitch_simd::inversePasses(
-                real.data(), imaginary.data(), t.size, t.cosines.data(), t.inverseSines.data()
-            );
-            return;
-        }
-        middlePasses(t.inverseSines);
-        size_t const half = t.size / 2;
-        realButterflies(
-            &real[0], &real[half], &imaginary[half], half, &t.cosines[half - 1], &t.inverseSines[half - 1]
-        );
-    }
-
-    // std::round semantics without the CRT call MSVC makes, or the compares and copysign it will
-    // not vectorize. Exact for |x| < 2^31; a zero result is +0, which binFrequencies accepts.
-    static double roundHalfAway(double x) {
-        double const whole = double(int(x));
-        double const fraction = x - whole;
-        return whole + double(int(2 * fraction));
-    }
-
-    // Each bin's true frequency (in bins) from how far its phase moved since the last frame.
-    // Separate arrays so the compiler can vectorize it.
-    static void binFrequencies(
-        float const* __restrict phase, float* __restrict lastPhase, float* __restrict frequency,
-        int count, double expected
-    ) {
-        for (int k = 0; k < count; ++k) {
-            double delta = double(phase[k]) - double(lastPhase[k]) - double(k) * expected;
-            lastPhase[k] = phase[k];
-            delta -= 2 * pi * roundHalfAway(delta / (2 * pi));
-            frequency[k] = float(double(k) + delta * double(overlap) / (2 * pi));
-        }
-    }
-
-    // Moves each bin's phase on by its new frequency, wrapped as FMOD does: outside [-pi, pi] a
-    // phase loses its whole turns. Inside it, turns truncate to 0, so no range test is needed.
-    static void advancePhases(
-        float const* __restrict shiftedFrequency, float* __restrict phaseSum, int count, double expected
-    ) {
-        for (int k = 0; k < count; ++k) {
-            double const delta =
-                (double(shiftedFrequency[k]) - double(k)) * 2 * pi / double(overlap) +
-                double(k) * expected;
-            double const phase = double(phaseSum[k]) + delta;
-            phaseSum[k] = float(phase - double(int(phase / (2 * pi))) * 2 * pi);
-        }
-    }
-
-    void processFrame(Channel& c, float pitch) {
+    void processFrame(Channel& c, float pitch, pitch_simd::Ops const& ops) {
         auto const& t = *tables;
         size_t const bins = t.size / 2;
-        double const expected = 2 * pi * double(t.step) / double(t.size);
-        bool const useAvx = !portableOnly && pitch_simd::available();
-        bool const useExactMath = !portableOnly && pitch_simd::exactFloatMath();
-        forwardTransform(c);
-        // The phases come first, so binFrequencies has no calls in it.
-        if (useExactMath)
-            pitch_simd::arguments(real.data(), imaginary.data(), phase.data(), bins + 1);
-        else
-            for (size_t k = 0; k <= bins; ++k)
-                phase[k] = std::arg(std::complex<float>(real[k], imaginary[k]));
-        if (useAvx)
-            pitch_simd::binFrequencies(
-                phase.data(), c.lastPhase.data(), frequency.data(), bins + 1, expected
-            );
-        else
-            binFrequencies(phase.data(), c.lastPhase.data(), frequency.data(), int(bins + 1), expected);
-        std::fill_n(shiftedMagnitude.data(), bins + 1, 0.f);
-        std::fill_n(shiftedFrequency.data(), bins + 1, 0.f);
+        ops.forwardR2C(
+            c.input.data(), specRe.data(), specIm.data(), tmpRe.data(), tmpIm.data(), t.plan
+        );
         size_t magCount = bins + 1;
         if (pitch > 1.f) {
             size_t limit = std::min<size_t>(bins, size_t(double(bins) / double(pitch)) + 2);
@@ -399,29 +180,41 @@ class PitchShifter {
                 --limit;
             magCount = limit + 1;
         }
+        ops.analyzeBins(
+            specRe.data(),
+            specIm.data(),
+            c.lastPhase.data(),
+            magnitude.data(),
+            frequency.data(),
+            magCount,
+            bins + 1
+        );
+        std::fill_n(shiftedMagnitude.data(), bins + 1, 0.f);
+        std::fill_n(shiftedFrequency.data(), bins + 1, 0.f);
         // FMOD rounds the destination bin; Bernsee truncates, which does not sound the same.
-        // Doubling is exact, so fusing it into the sum rounds as the separate steps did.
-        if (useExactMath) {
-            pitch_simd::magnitudes(real.data(), imaginary.data(), magnitude.data(), magCount);
-            for (size_t k = 0; k < magCount; ++k) {
-                size_t const target = size_t(float(k) * pitch + .5f);
-                shiftedMagnitude[target] += 2 * magnitude[k];
-                shiftedFrequency[target] = frequency[k] * pitch;
-            }
+        for (size_t k = 0; k < magCount; ++k) {
+            size_t const target = size_t(float(k) * pitch + .5f);
+            shiftedMagnitude[target] += magnitude[k];
+            shiftedFrequency[target] = frequency[k] * pitch;
         }
-        else {
-            for (size_t k = 0; k < magCount; ++k) {
-                size_t const target = size_t(float(k) * pitch + .5f);
-                shiftedMagnitude[target] += 2 * std::abs(std::complex<float>(real[k], imaginary[k]));
-                shiftedFrequency[target] = frequency[k] * pitch;
-            }
-        }
-        if (useAvx)
-            pitch_simd::advancePhases(shiftedFrequency.data(), c.phaseSum.data(), bins + 1, expected);
-        else advancePhases(shiftedFrequency.data(), c.phaseSum.data(), int(bins + 1), expected);
-        inverseTransform(c);
-        for (size_t k = 0; k < t.size; ++k)
-            c.accumulator[k] += t.scaledWindow[k] * real[k];
+        ops.synthesizeBins(
+            shiftedMagnitude.data(),
+            shiftedFrequency.data(),
+            c.phaseSum.data(),
+            polarRe.data(),
+            polarIm.data(),
+            bins + 1
+        );
+        ops.inverseC2R(
+            polarRe.data(),
+            polarIm.data(),
+            specRe.data(),
+            specIm.data(),
+            tmpRe.data(),
+            tmpIm.data(),
+            c.accumulator.data(),
+            t.plan
+        );
         std::copy_n(c.accumulator.begin(), t.step, c.output.begin());
         std::copy(
             c.accumulator.begin() + t.step, c.accumulator.begin() + t.size, c.accumulator.begin()
@@ -433,13 +226,21 @@ class PitchShifter {
 public:
     // Tests set this to check the AVX loops against the portable ones; leave it false elsewhere.
     bool portableOnly = false;
+    pitch_simd::Backend backend = pitch_simd::Backend::Auto;
 
     explicit PitchShifter(size_t gateFrames = 512) : gateFrames(gateFrames ? gateFrames : 512) {}
 
     static void prepareTables() {
         (void)allTables();
-        (void)pitch_simd::available();
-        (void)pitch_simd::exactFloatMath();
+        (void)pitch_simd::activeBackend();
+    }
+
+    static pitch_simd::Plan const& planFor(uint32_t fftSize) {
+        size_t const normalized = normalizeFft(fftSize);
+        size_t index = 0;
+        for (size_t smaller = 256; smaller < normalized; smaller *= 2)
+            ++index;
+        return allTables()[index].plan;
     }
 
     bool active() const {
@@ -487,24 +288,10 @@ public:
         if (normalizeFft(fftSize) != size) reset(fftSize);
         pitch = std::clamp(pitch, .5f, 2.f);
         double const threshold = .001 * double(frames) / double(gateFrames);
+        auto const& ops = currentOps();
         if (synced) {
-            bool identical = true;
-            for (size_t i = 0; i < frames; ++i) {
-                uint32_t leftBits = 0, rightBits = 0;
-                std::memcpy(&leftBits, &audio[i * 2], sizeof(uint32_t));
-                std::memcpy(&rightBits, &audio[i * 2 + 1], sizeof(uint32_t));
-                if (leftBits != rightBits) {
-                    identical = false;
-                    break;
-                }
-            }
-            if (identical) {
-                double sum = 0;
-                for (size_t i = 0; i < frames; ++i) {
-                    auto& sample = audio[i * 2];
-                    if (!(std::abs(sample) <= 1e6f)) sample = 0;
-                    sum += std::abs(sample);
-                }
+            if (ops.channelsIdentical(audio, frames)) {
+                double const sum = ops.scrubAndAbsSum(audio, frames, 0, true);
                 if (sum < threshold) {
                     std::fill_n(audio, frames * 2, 0.f);
                     return;
@@ -521,7 +308,7 @@ public:
                     audio[i * 2 + 1] = out;
                     if (++c.cursor >= tables->size) {
                         c.cursor = tables->latency;
-                        processFrame(c, pitch);
+                        processFrame(c, pitch, ops);
                     }
                 }
                 return;
@@ -530,14 +317,9 @@ public:
             synced = false;
         }
         for (size_t ch = 0; ch < 2; ++ch) {
-            double sum = 0;
-            for (size_t i = 0; i < frames; ++i) {
-                // A corrupt float WAV must not poison the retained FFT/phase state: NaN, Inf, or
-                // a sample that overflows the FFT. 1e6 is 120 dB above full scale.
-                auto& sample = audio[i * 2 + ch];
-                if (!(std::abs(sample) <= 1e6f)) sample = 0;
-                sum += std::abs(sample);
-            }
+            // A corrupt float WAV must not poison the retained FFT/phase state: NaN, Inf, or
+            // a sample that overflows the FFT. 1e6 is 120 dB above full scale.
+            double const sum = ops.scrubAndAbsSum(audio, frames, ch, false);
             if (sum < threshold) {
                 for (size_t i = 0; i < frames; ++i)
                     audio[i * 2 + ch] = 0;
@@ -553,7 +335,7 @@ public:
                 audio[i * 2 + ch] = c.output[c.cursor - tables->latency];
                 if (++c.cursor >= tables->size) {
                     c.cursor = tables->latency;
-                    processFrame(c, pitch);
+                    processFrame(c, pitch, ops);
                 }
             }
         }
