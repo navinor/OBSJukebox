@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -163,7 +162,6 @@ class PitchShifter {
     std::array<float, maxHalf> tmpRe{}, tmpIm{};
 
     pitch_simd::Ops const& currentOps() const {
-        if (portableOnly) return pitch_simd::opsFor(pitch_simd::Backend::Portable);
         return pitch_simd::opsFor(backend);
     }
 
@@ -224,8 +222,6 @@ class PitchShifter {
     }
 
 public:
-    // Tests set this to check the AVX loops against the portable ones; leave it false elsewhere.
-    bool portableOnly = false;
     pitch_simd::Backend backend = pitch_simd::Backend::Auto;
 
     explicit PitchShifter(size_t gateFrames = 512) : gateFrames(gateFrames ? gateFrames : 512) {}
@@ -277,18 +273,8 @@ public:
         tables = &allTables()[index];
     }
 
-    // `gateFrames` is FMOD's mixing block: a channel whose block sums below 0.001, scaled for a
-    // shorter call, outputs silence and keeps its state, so a pause holds the audio in the stage.
-    void process(float* audio, size_t frames, float pitch, uint32_t fftSize) {
-        if (!audio || !frames) return;
-        if (!std::isfinite(pitch)) {
-            clear();
-            return;
-        }
-        if (normalizeFft(fftSize) != size) reset(fftSize);
-        pitch = std::clamp(pitch, .5f, 2.f);
+    void processChunk(float* audio, size_t frames, float pitch, pitch_simd::Ops const& ops) {
         double const threshold = .001 * double(frames) / double(gateFrames);
-        auto const& ops = currentOps();
         if (synced) {
             if (ops.channelsIdentical(audio, frames)) {
                 double const sum = ops.scrubAndAbsSum(audio, frames, 0, true);
@@ -338,6 +324,26 @@ public:
                     processFrame(c, pitch, ops);
                 }
             }
+        }
+    }
+
+    // `gateFrames` is FMOD's mixing block: a channel whose block sums below 0.001, scaled for a
+    // shorter call, outputs silence and keeps its state, so a pause holds the audio in the stage.
+    void process(float* audio, size_t frames, float pitch, uint32_t fftSize) {
+        if (!audio || !frames) return;
+        if (!std::isfinite(pitch)) {
+            clear();
+            return;
+        }
+        if (normalizeFft(fftSize) != size) reset(fftSize);
+        pitch = std::clamp(pitch, .5f, 2.f);
+        auto const& ops = currentOps();
+        constexpr size_t maxGateChunk = 480;
+        size_t done = 0;
+        while (done < frames) {
+            size_t const chunk = std::min(frames - done, maxGateChunk);
+            processChunk(audio + done * 2, chunk, pitch, ops);
+            done += chunk;
         }
     }
 };

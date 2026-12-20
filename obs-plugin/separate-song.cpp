@@ -248,7 +248,7 @@ static uint64_t since(uint64_t t, uint64_t now) {
     return now > t ? now - t : 0;
 }
 
-// OBS takes audio in 10 ms blocks of 480 stereo frames at 48 kHz.
+// OBS takes audio in 20 ms blocks of 960 stereo frames at 48 kHz.
 constexpr size_t blockFrames = 960;
 constexpr uint32_t blockRate = 48000;
 using AudioBlock = std::array<float, blockFrames * 2>;
@@ -1032,6 +1032,7 @@ class Receiver {
                     "plugin"
                 );
             lastNewModPacket = now;
+            shm.skipPending();
             return;
         }
         SongLinkPacket song{};
@@ -1107,7 +1108,7 @@ public:
                 );
             }
         }
-        shm.open(receiverPort());
+        if (sock != BAD_SOCKET) shm.open(receiverPort());
         if (!shm.ready() && sock == BAD_SOCKET) {
             blog(LOG_ERROR, "[OBS Jukebox] Could not bind local game link on port %d", receiverPort());
             return;
@@ -1165,8 +1166,9 @@ public:
                         continue;
                     }
                 }
-                int const ms = waitTimeoutMs(now);
+                int ms = waitTimeoutMs(now);
 #ifdef _WIN32
+                if (!stopEvent && (ms < 0 || ms > 50)) ms = 50;
                 HANDLE handles[3];
                 DWORD count = 0;
                 if (stopEvent) handles[count++] = stopEvent;
@@ -1181,6 +1183,7 @@ public:
                     WSAEnumNetworkEvents(sock, udpEvent, &events);
                 }
 #elif defined(__APPLE__)
+                if (stopPipe[0] < 0 && (ms < 0 || ms > 50)) ms = 50;
                 if (kq >= 0) {
                     struct kevent readyEvents[4];
                     timespec ts{};
@@ -1197,6 +1200,7 @@ public:
                 }
                 if (shm.ready()) shm.clearSleeping();
 #else
+                if (stopPipe[0] < 0 && (ms < 0 || ms > 50)) ms = 50;
                 pollfd fds[2]{};
                 nfds_t count = 0;
                 if (stopPipe[0] >= 0) fds[count++] = {stopPipe[0], POLLIN, 0};
@@ -2012,7 +2016,7 @@ struct SongSource {
         }
     }
 
-    // Music decodes up to two blocks ahead, since opening, seeking and decoding take variable time.
+    // Music decodes one 20 ms block at a time on the 40 ms timeline.
     void decodeMusic() {
         AudioThreadScheduling const scheduling;
         produceBlocks(
@@ -2049,6 +2053,10 @@ struct SongSource {
                 resetEffectsChain();
             },
             [&] {
+                if (effectsChainBusy &&
+                    since(linkReceiver->lastHeard.load(std::memory_order_acquire), os_gettime_ns()) >
+                        2100000000ULL)
+                    resetEffectsChain();
                 return effectsNeeded();
             }
         );
@@ -2060,11 +2068,14 @@ struct SongSource {
     }
 
     bool effectsNeeded() const {
-        return active && linkReceiver->globalPacketFrom(wantedTimestamp.load(), !effectsChainBusy);
+        return active &&
+            since(linkReceiver->lastHeard.load(std::memory_order_acquire), os_gettime_ns()) <=
+            2100000000ULL &&
+            linkReceiver->globalPacketFrom(wantedTimestamp.load(), !effectsChainBusy);
     }
 
     bool outputIdle(uint64_t now, uint64_t startTime) const {
-        return !hasVoices && !effectsChainBusy &&
+        return !hasVoices &&
             since(linkReceiver->lastHeard.load(std::memory_order_seq_cst), now) > 2100000000ULL &&
             since(startTime, now) > 500000000ULL;
     }

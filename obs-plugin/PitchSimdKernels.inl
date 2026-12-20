@@ -694,7 +694,8 @@ PITCH_SIMD_ATTR bool channelsIdentical(float const* stereo, size_t frames) {
         __m256 const v = _mm256_loadu_ps(stereo + i * 2);
         __m256 const swapped = _mm256_permute_ps(v, _MM_SHUFFLE(2, 3, 0, 1));
         __m256 const diff = _mm256_xor_ps(v, swapped);
-        if (!_mm256_testz_ps(diff, diff)) {
+        __m256i const diffBits = _mm256_castps_si256(diff);
+        if (!_mm256_testz_si256(diffBits, diffBits)) {
             _mm256_zeroupper();
             return false;
         }

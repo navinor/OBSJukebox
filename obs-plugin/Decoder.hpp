@@ -297,9 +297,11 @@ public:
         }
         size_t const cacheFrames = cache.size() / 2;
         double const step = rate * double(sampleRate) / 48000.;
-        size_t const maxChunk = step > 0 && std::isfinite(step) ?
-            std::max<size_t>(1, size_t(double(cacheFrames - 4) / step)) :
-            frames;
+        size_t maxChunk = frames;
+        if (step > 0 && std::isfinite(step)) {
+            double const limit = std::floor(double(cacheFrames - 4) / step);
+            if (limit < double(frames)) maxChunk = limit >= 1.0 ? size_t(limit) : size_t(1);
+        }
         size_t done = 0;
         while (done < frames) {
             size_t const chunk = std::min(frames - done, maxChunk);

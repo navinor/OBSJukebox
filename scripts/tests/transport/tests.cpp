@@ -193,6 +193,13 @@ static void shmLinkChecks() {
         assert(consumer.open(testPort));
         ShmProducer producer;
         assert(producer.open(testPort));
+        bool duplicateConsumerOpened = true;
+        std::thread([&] {
+            ShmConsumer duplicateConsumer;
+            duplicateConsumerOpened = duplicateConsumer.open(testPort);
+            duplicateConsumer.close();
+        }).join();
+        assert(!duplicateConsumerOpened);
         bool duplicateOpened = true;
         std::thread([&] {
             ShmProducer duplicate;

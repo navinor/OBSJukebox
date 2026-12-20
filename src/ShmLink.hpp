@@ -8,9 +8,9 @@
 #ifdef _WIN32
     #include "Socket.hpp"
     #include <windows.h>
+    #include <aclapi.h>
     #include <sddl.h>
     #include <vector>
-    #pragma comment(lib, "advapi32")
 #elif defined(__APPLE__)
     #include <cerrno>
     #include <cstdlib>
@@ -158,6 +158,8 @@ inline void pretouchLayout(ShmLayout* layout) {
 
 #ifdef _WIN32
 class OwnerSecurity {
+    std::vector<unsigned char> tokenBuffer;
+    PSID ownerSid = nullptr;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     SECURITY_ATTRIBUTES attrs{};
 
@@ -171,20 +173,28 @@ public:
             CloseHandle(token);
             return;
         }
-        std::vector<unsigned char> buffer(needed);
+        tokenBuffer.resize(needed);
         bool const ok =
-            GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed) != FALSE;
+            GetTokenInformation(token, TokenUser, tokenBuffer.data(), needed, &needed) != FALSE;
         CloseHandle(token);
-        if (!ok) return;
-        auto const* user = reinterpret_cast<TOKEN_USER const*>(buffer.data());
+        if (!ok) {
+            tokenBuffer.clear();
+            return;
+        }
+        auto const* user = reinterpret_cast<TOKEN_USER const*>(tokenBuffer.data());
+        ownerSid = user->User.Sid;
         LPWSTR sid = nullptr;
-        if (!ConvertSidToStringSidW(user->User.Sid, &sid)) return;
-        std::wstring const sddl = std::wstring(L"D:P(A;;GA;;;") + sid + L")";
+        if (!ConvertSidToStringSidW(ownerSid, &sid)) {
+            ownerSid = nullptr;
+            return;
+        }
+        std::wstring const sddl = std::wstring(L"O:") + sid + L"D:P(A;;GA;;;" + sid + L")";
         LocalFree(sid);
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr
             )) {
             descriptor = nullptr;
+            ownerSid = nullptr;
             return;
         }
         attrs.nLength = sizeof(attrs);
@@ -200,11 +210,58 @@ public:
     OwnerSecurity& operator=(OwnerSecurity const&) = delete;
 
     bool valid() const {
-        return descriptor != nullptr;
+        return descriptor != nullptr && ownerSid != nullptr;
     }
 
     SECURITY_ATTRIBUTES* get() {
         return descriptor ? &attrs : nullptr;
+    }
+
+    bool verifyObject(HANDLE handle) const {
+        if (!valid() || !handle) return false;
+        PSID actualOwner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &actualOwner,
+                nullptr,
+                &dacl,
+                nullptr,
+                &sd
+            ) != ERROR_SUCCESS)
+            return false;
+        bool ok =
+            actualOwner != nullptr && EqualSid(actualOwner, ownerSid) != FALSE && dacl != nullptr;
+        if (ok) {
+            ACL_SIZE_INFORMATION info{};
+            if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation) ||
+                info.AceCount == 0)
+                ok = false;
+            else {
+                for (DWORD i = 0; i < info.AceCount; ++i) {
+                    LPVOID ace = nullptr;
+                    if (!GetAce(dacl, i, &ace) || !ace) {
+                        ok = false;
+                        break;
+                    }
+                    auto const* header = static_cast<ACE_HEADER const*>(ace);
+                    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                        ok = false;
+                        break;
+                    }
+                    auto const* allowed = static_cast<ACCESS_ALLOWED_ACE const*>(ace);
+                    if (!EqualSid(const_cast<DWORD*>(&allowed->SidStart), ownerSid)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (sd) LocalFree(sd);
+        return ok;
     }
 };
 
@@ -218,6 +275,10 @@ inline std::wstring wakeObjectName(int port) {
 
 inline std::wstring producerMutexName(int port) {
     return L"Local\\OBSJukeboxProducer-v1-" + std::to_wstring(port);
+}
+
+inline std::wstring consumerMutexName(int port) {
+    return L"Local\\OBSJukeboxConsumer-v1-" + std::to_wstring(port);
 }
 #elif defined(__APPLE__)
 inline std::string shmObjectName(int port) {
@@ -250,6 +311,10 @@ inline std::string producerLockPath(int port) {
         if (!ec) return (dir / ("link-shm-" + std::to_string(port) + ".lock")).string();
     }
     return doorbellDirPath() + "/l-" + std::to_string(port);
+}
+
+inline std::string consumerLockPath(int port) {
+    return doorbellDirPath() + "/c-" + std::to_string(port);
 }
 
 inline ShmLayout* openPosixShm(int port) {
@@ -300,21 +365,27 @@ class ShmProducer {
     void wakeReader() const {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (layout->header.readerSleeping.exchange(0, std::memory_order_acq_rel) != 1) return;
+        bool woken = false;
 #ifdef _WIN32
-        if (wakeEvent) SetEvent(wakeEvent);
+        if (wakeEvent) woken = SetEvent(wakeEvent) != FALSE;
 #elif defined(__APPLE__)
         if (doorbellFd >= 0) {
             uint8_t byte = 1;
-            (void)::sendto(
-                doorbellFd,
-                &byte,
-                1,
-                MSG_DONTWAIT,
-                reinterpret_cast<sockaddr const*>(&doorbellAddr),
-                sizeof(doorbellAddr)
-            );
+            ssize_t n = -1;
+            do {
+                n = ::sendto(
+                    doorbellFd,
+                    &byte,
+                    1,
+                    MSG_DONTWAIT,
+                    reinterpret_cast<sockaddr const*>(&doorbellAddr),
+                    sizeof(doorbellAddr)
+                );
+            } while (n < 0 && errno == EINTR);
+            woken = n >= 0;
         }
 #endif
+        if (!woken) layout->header.readerSleeping.store(1, std::memory_order_release);
     }
 
 public:
@@ -331,6 +402,11 @@ public:
         auto const mutexName = producerMutexName(port);
         producerMutex = CreateMutexW(security.get(), FALSE, mutexName.c_str());
         if (!producerMutex) return false;
+        if (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(producerMutex)) {
+            CloseHandle(producerMutex);
+            producerMutex = nullptr;
+            return false;
+        }
         DWORD const lockResult = WaitForSingleObject(producerMutex, 0);
         if (lockResult != WAIT_OBJECT_0 && lockResult != WAIT_ABANDONED) {
             CloseHandle(producerMutex);
@@ -346,7 +422,7 @@ public:
             DWORD(sizeof(ShmLayout)),
             mapName.c_str()
         );
-        if (!mapping) {
+        if (!mapping || (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(mapping))) {
             shutdown();
             return false;
         }
@@ -359,7 +435,8 @@ public:
         }
         auto const wakeName = wakeObjectName(port);
         wakeEvent = CreateEventW(security.get(), FALSE, FALSE, wakeName.c_str());
-        if (!wakeEvent) {
+        if (!wakeEvent ||
+            (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(wakeEvent))) {
             shutdown();
             return false;
         }
@@ -495,9 +572,12 @@ class ShmConsumer {
     uint64_t songReadSeq = 0;
     uint64_t effectsReadSeq = 0;
 #ifdef _WIN32
+    HANDLE consumerMutex = nullptr;
+    bool consumerLocked = false;
     HANDLE mapping = nullptr;
     HANDLE wakeEvent = nullptr;
 #elif defined(__APPLE__)
+    int consumerLockFd = -1;
     int doorbellFd = -1;
     std::string doorbellPath;
 #endif
@@ -525,6 +605,19 @@ public:
 #ifdef _WIN32
         OwnerSecurity security;
         if (!security.valid()) return false;
+        auto const lockName = consumerMutexName(port);
+        consumerMutex = CreateMutexW(security.get(), FALSE, lockName.c_str());
+        if (!consumerMutex ||
+            (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(consumerMutex))) {
+            close();
+            return false;
+        }
+        DWORD const lockResult = WaitForSingleObject(consumerMutex, 0);
+        if (lockResult != WAIT_OBJECT_0 && lockResult != WAIT_ABANDONED) {
+            close();
+            return false;
+        }
+        consumerLocked = true;
         auto const mapName = mapObjectName(port);
         mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
@@ -534,7 +627,10 @@ public:
             DWORD(sizeof(ShmLayout)),
             mapName.c_str()
         );
-        if (!mapping) return false;
+        if (!mapping || (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(mapping))) {
+            close();
+            return false;
+        }
         layout = static_cast<ShmLayout*>(
             MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmLayout))
         );
@@ -544,7 +640,8 @@ public:
         }
         auto const wakeName = wakeObjectName(port);
         wakeEvent = CreateEventW(security.get(), FALSE, FALSE, wakeName.c_str());
-        if (!wakeEvent) {
+        if (!wakeEvent ||
+            (GetLastError() == ERROR_ALREADY_EXISTS && !security.verifyObject(wakeEvent))) {
             close();
             return false;
         }
@@ -552,8 +649,19 @@ public:
         return true;
 #elif defined(__APPLE__)
         if (!ensureOwnerDir(doorbellDirPath())) return false;
+        auto const lockPath = consumerLockPath(port);
+        consumerLockFd = ::open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (consumerLockFd < 0) return false;
+        if (::flock(consumerLockFd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(consumerLockFd);
+            consumerLockFd = -1;
+            return false;
+        }
         layout = openPosixShm(port);
-        if (!layout) return false;
+        if (!layout) {
+            close();
+            return false;
+        }
         doorbellFd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
         if (doorbellFd < 0) {
             close();
@@ -600,6 +708,12 @@ public:
             CloseHandle(wakeEvent);
             wakeEvent = nullptr;
         }
+        if (consumerMutex) {
+            if (consumerLocked) ReleaseMutex(consumerMutex);
+            CloseHandle(consumerMutex);
+            consumerMutex = nullptr;
+            consumerLocked = false;
+        }
 #elif defined(__APPLE__)
         if (layout) {
             ::munmap(layout, sizeof(ShmLayout));
@@ -613,6 +727,10 @@ public:
             ::unlink(doorbellPath.c_str());
             doorbellPath.clear();
         }
+        if (consumerLockFd >= 0) {
+            ::close(consumerLockFd);
+            consumerLockFd = -1;
+        }
 #endif
     }
 
@@ -625,15 +743,25 @@ public:
         return layout->header.protocolVersion.load(std::memory_order_acquire);
     }
 
+    void skipPending() {
+        if (!layout || layout->header.magic.load(std::memory_order_acquire) != SHM_MAGIC) return;
+        songReadSeq = layout->songs.writeSeq.load(std::memory_order_acquire);
+        effectsReadSeq = layout->effects.writeSeq.load(std::memory_order_acquire);
+    }
+
     bool hasPending() const {
         if (!layout) return false;
         if (layout->header.magic.load(std::memory_order_acquire) != SHM_MAGIC) return false;
-        return layout->songs.writeSeq.load(std::memory_order_acquire) != songReadSeq ||
-            layout->effects.writeSeq.load(std::memory_order_acquire) != effectsReadSeq;
+        if (layout->header.protocolVersion.load(std::memory_order_acquire) > SHM_PROTOCOL_VERSION)
+            return false;
+        return layout->songs.writeSeq.load(std::memory_order_seq_cst) != songReadSeq ||
+            layout->effects.writeSeq.load(std::memory_order_seq_cst) != effectsReadSeq;
     }
 
     void markSleeping() {
-        if (layout) layout->header.readerSleeping.store(1, std::memory_order_seq_cst);
+        if (!layout) return;
+        layout->header.readerSleeping.store(1, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     void clearSleeping() {

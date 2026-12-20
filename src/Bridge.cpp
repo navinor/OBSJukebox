@@ -247,6 +247,7 @@ void Bridge::enqueueUdp(SongLinkPacket const& packet) {
 
 void Bridge::checkLegacyUdpBeacon(SongLinkPacket const& packet, uint64_t now) {
     if (socket == BAD_SOCKET) return;
+    if (lastBeaconNs && now > lastBeaconNs && now - lastBeaconNs < 1000000000ULL) return;
     for (int i = 0; i < 8; ++i) {
         ClockSyncPacket probe{};
         sockaddr_in peer{};
@@ -285,7 +286,6 @@ void Bridge::checkLegacyUdpBeacon(SongLinkPacket const& packet, uint64_t now) {
             return;
         }
     }
-    if (lastBeaconNs && now > lastBeaconNs && now - lastBeaconNs < 1000000000ULL) return;
     lastBeaconNs = now;
     SongLinkPacket beacon = packet;
     signPacket(processLinkKey(), beacon);
@@ -314,7 +314,18 @@ void Bridge::publish(Snapshot const& s) {
         if (ack != lastAckSeq) {
             lastAckSeq = ack;
             lastAckTimeNs = now;
-            if (shm::shmLink().udpFallback()) shm::shmLink().setUdpFallback(false);
+            if (shm::shmLink().udpFallback()) {
+                shm::shmLink().setUdpFallback(false);
+                stopUdpThreads();
+            }
+            if (lastBeaconNs && socket != BAD_SOCKET) {
+                char discard[sizeof(ClockSyncPacket) + 1];
+                for (int i = 0; i < 16; ++i) {
+                    if (recvfrom(socket, discard, int(sizeof(discard)), 0, nullptr, nullptr) <= 0)
+                        break;
+                }
+                lastBeaconNs = 0;
+            }
         }
         else if (ack > 0 && written <= ack + 32) {
             lastAckTimeNs = now;

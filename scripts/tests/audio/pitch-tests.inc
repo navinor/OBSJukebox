@@ -423,6 +423,7 @@ static bool pitchSignalsClose(
             std::memcpy(&r, &actual[i + 1], sizeof(r));
             if (l != r) ok = false;
         }
+    if ((xx == 0.0) != (yy == 0.0)) ok = false;
     double const correlation = xx > 0 && yy > 0 ? xy / std::sqrt(xx * yy) : 1.;
     double const level = xx > 0 && yy > 0 ? std::abs(10. * std::log10(xx / yy)) : 0.;
     if (!ok || correlation < minCorrelation || level > maxLevelDb) {
@@ -565,8 +566,18 @@ static void pitchSimdTest() {
                     maxRoundtripErr, std::abs(double(acc[i]) - double(in[i]) * double(plan.window[i]))
                 );
         }
-        return finite && maxAtanErr < 1e-6 && maxMagRelErr < 1e-6 && maxSinCosErr < 1e-6 &&
-            maxRoundtripErr < 1e-5;
+        float sameSignStereo[16]{};
+        for (size_t i = 0; i < 8; ++i) {
+            sameSignStereo[i * 2] = 0.25f + 0.01f * float(i);
+            sameSignStereo[i * 2 + 1] = 0.50f + 0.01f * float(i);
+        }
+        bool const stereoDistinct = !ops.channelsIdentical(sameSignStereo, 8);
+        float sameSignMono[16]{};
+        for (size_t i = 0; i < 8; ++i)
+            sameSignMono[i * 2] = sameSignMono[i * 2 + 1] = 0.25f + 0.01f * float(i);
+        bool const monoIdentical = ops.channelsIdentical(sameSignMono, 8);
+        return finite && stereoDistinct && monoIdentical && maxAtanErr < 1e-6 &&
+            maxMagRelErr < 1e-6 && maxSinCosErr < 1e-6 && maxRoundtripErr < 1e-5;
     };
 
     bool kernelsOk = testKernels(pitch_simd::Backend::Portable);
