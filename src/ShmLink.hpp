@@ -336,7 +336,7 @@ inline ShmLayout* openPosixShm(int port) {
             return nullptr;
         }
     }
-    if (st.st_size != off_t(sizeof(ShmLayout))) {
+    if (st.st_size < off_t(sizeof(ShmLayout))) {
         ::close(fd);
         return nullptr;
     }

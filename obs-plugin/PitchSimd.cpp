@@ -232,7 +232,7 @@ void analyzeBins(
     for (size_t k = 0; k < count; ++k) {
         float const xr = re[k], xi = im[k];
         magnitude[k] = std::sqrt(xr * xr + xi * xi);
-        float const ph = std::atan2(xi, xr);
+        float const ph = float(std::atan2(double(xi), double(xr)));
         float delta = (ph - lastPhase[k]) - kPhaseStep[k & 3u];
         lastPhase[k] = ph;
         delta -= std::round(delta * kInvTwoPi) * kTwoPi;

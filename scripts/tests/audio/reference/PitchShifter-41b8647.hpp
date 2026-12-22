@@ -118,7 +118,7 @@ class PitchShifter {
         transform(false);
         // Analysis: each bin's magnitude and true frequency (in bins) from its phase advance.
         for (size_t k = 0; k <= bins; ++k) {
-            float const phase = std::arg(spectrum[k]);
+            float const phase = float(std::arg(std::complex<double>(spectrum[k])));
             magnitude[k] = 2 * std::abs(spectrum[k]);
             double delta = double(phase) - double(c.lastPhase[k]) - double(k) * expected;
             c.lastPhase[k] = phase;
