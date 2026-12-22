@@ -510,7 +510,7 @@ static void pitchSimdTest() {
             re[i] = i < std::size(corners) ? corners[i][0] : dist(rng);
             im[i] = i < std::size(corners) ? corners[i][1] : dist(rng);
         }
-        ops.analyzeBins(re.data(), im.data(), lp.data(), mag.data(), freq.data(), count, count);
+        ops.analyzeBins(re.data(), im.data(), lp.data(), mag.data(), freq.data(), count);
         double maxAtanErr = 0, maxMagRelErr = 0;
         bool finite = true;
         for (size_t i = 0; i < count; ++i) {

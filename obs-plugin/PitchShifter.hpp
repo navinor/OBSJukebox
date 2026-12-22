@@ -50,7 +50,7 @@ struct Ops {
     );
     void (*analyzeBins)(
         float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-        size_t magCount, size_t count
+        size_t count
     );
     void (*synthesizeBins)(
         float const* shiftedMagnitude, float const* shiftedFrequency, float* phaseSum, float* outRe,
@@ -168,6 +168,9 @@ class PitchShifter {
     void processFrame(Channel& c, float pitch, pitch_simd::Ops const& ops) {
         auto const& t = *tables;
         size_t const bins = t.size / 2;
+        auto wholeVectors = [&](size_t count) {
+            return std::min(bins + 1, (count + 7) & ~size_t(7));
+        };
         ops.forwardR2C(
             c.input.data(), specRe.data(), specIm.data(), tmpRe.data(), tmpIm.data(), t.plan
         );
@@ -184,14 +187,14 @@ class PitchShifter {
             c.lastPhase.data(),
             magnitude.data(),
             frequency.data(),
-            magCount,
-            bins + 1
+            wholeVectors(magCount)
         );
-        std::fill_n(shiftedMagnitude.data(), bins + 1, 0.f);
-        std::fill_n(shiftedFrequency.data(), bins + 1, 0.f);
+        size_t const shiftedCount = wholeVectors(size_t(float(magCount - 1) * pitch + .5f) + 1);
+        std::fill_n(shiftedMagnitude.data(), shiftedCount, 0.f);
+        std::fill_n(shiftedFrequency.data(), shiftedCount, 0.f);
         // FMOD rounds the destination bin; Bernsee truncates, which does not sound the same.
-        for (size_t k = 0; k < magCount; ++k) {
-            size_t const target = size_t(float(k) * pitch + .5f);
+        for (int k = 0; k < int(magCount); ++k) {
+            int const target = int(float(k) * pitch + .5f);
             shiftedMagnitude[target] += magnitude[k];
             shiftedFrequency[target] = frequency[k] * pitch;
         }
@@ -201,8 +204,10 @@ class PitchShifter {
             c.phaseSum.data(),
             polarRe.data(),
             polarIm.data(),
-            bins + 1
+            shiftedCount
         );
+        std::fill(polarRe.begin() + shiftedCount, polarRe.begin() + bins + 1, 0.f);
+        std::fill(polarIm.begin() + shiftedCount, polarIm.begin() + bins + 1, 0.f);
         ops.inverseC2R(
             polarRe.data(),
             polarIm.data(),
@@ -219,6 +224,25 @@ class PitchShifter {
         );
         std::fill(c.accumulator.begin() + t.size - t.step, c.accumulator.begin() + t.size, 0.f);
         std::copy(c.input.begin() + t.step, c.input.begin() + t.size, c.input.begin());
+    }
+
+    void feed(Channel& c, float* samples, size_t frames, float pitch, pitch_simd::Ops const& ops) {
+        while (frames) {
+            size_t const count = std::min(frames, tables->size - c.cursor);
+            float* const input = c.input.data() + c.cursor;
+            float const* const output = c.output.data() + (c.cursor - tables->latency);
+            for (size_t i = 0; i < count; ++i)
+                input[i] = samples[i * 2];
+            for (size_t i = 0; i < count; ++i)
+                samples[i * 2] = output[i];
+            c.cursor += count;
+            samples += count * 2;
+            frames -= count;
+            if (c.cursor == tables->size) {
+                c.cursor = tables->latency;
+                processFrame(c, pitch, ops);
+            }
+        }
     }
 
 public:
@@ -287,16 +311,9 @@ public:
                     c.primed = true;
                     c.cursor = tables->latency;
                 }
-                for (size_t i = 0; i < frames; ++i) {
-                    c.input[c.cursor] = audio[i * 2];
-                    float const out = c.output[c.cursor - tables->latency];
-                    audio[i * 2] = out;
-                    audio[i * 2 + 1] = out;
-                    if (++c.cursor >= tables->size) {
-                        c.cursor = tables->latency;
-                        processFrame(c, pitch, ops);
-                    }
-                }
+                feed(c, audio, frames, pitch, ops);
+                for (size_t i = 0; i < frames; ++i)
+                    audio[i * 2 + 1] = audio[i * 2];
                 return;
             }
             channels[1] = channels[0];
@@ -316,14 +333,7 @@ public:
                 c.primed = true;
                 c.cursor = tables->latency;
             }
-            for (size_t i = 0; i < frames; ++i) {
-                c.input[c.cursor] = audio[i * 2 + ch];
-                audio[i * 2 + ch] = c.output[c.cursor - tables->latency];
-                if (++c.cursor >= tables->size) {
-                    c.cursor = tables->latency;
-                    processFrame(c, pitch, ops);
-                }
-            }
+            feed(c, audio + ch, frames, pitch, ops);
         }
     }
 

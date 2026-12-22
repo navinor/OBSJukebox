@@ -572,8 +572,7 @@ PITCH_SIMD_ATTR void inverseC2R(
 }
 
 PITCH_SIMD_ATTR void analyzeBins(
-    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-    size_t magCount, size_t count
+    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency, size_t count
 ) {
     __m256 const kExp =
         _mm256_setr_ps(0.f, kHalfPi, kPi, kThreeHalfPi, 0.f, kHalfPi, kPi, kThreeHalfPi);
@@ -586,15 +585,7 @@ PITCH_SIMD_ATTR void analyzeBins(
     for (; k + 8 <= count; k += 8) {
         __m256 const xr = _mm256_loadu_ps(re + k);
         __m256 const xi = _mm256_loadu_ps(im + k);
-        if (k + 8 <= magCount) {
-            _mm256_storeu_ps(magnitude + k, _mm256_sqrt_ps(fmadd(xr, xr, _mm256_mul_ps(xi, xi))));
-        }
-        else if (k < magCount) {
-            alignas(32) float tmp[8];
-            _mm256_storeu_ps(tmp, _mm256_sqrt_ps(fmadd(xr, xr, _mm256_mul_ps(xi, xi))));
-            for (size_t j = 0; k + j < magCount; ++j)
-                magnitude[k + j] = tmp[j];
-        }
+        _mm256_storeu_ps(magnitude + k, _mm256_sqrt_ps(fmadd(xr, xr, _mm256_mul_ps(xi, xi))));
         __m256 const ph = fastAtan2Vec(xi, xr);
         __m256 const lp = _mm256_loadu_ps(lastPhase + k);
         _mm256_storeu_ps(lastPhase + k, ph);
@@ -607,7 +598,7 @@ PITCH_SIMD_ATTR void analyzeBins(
     static constexpr float kPhaseStep[4] = {0.f, kHalfPi, kPi, kThreeHalfPi};
     for (; k < count; ++k) {
         float const xr = re[k], xi = im[k];
-        if (k < magCount) magnitude[k] = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(xr * xr + xi * xi)));
+        magnitude[k] = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(xr * xr + xi * xi)));
         float const ph = _mm_cvtss_f32(
             _mm256_castps256_ps128(fastAtan2Vec(_mm256_set1_ps(xi), _mm256_set1_ps(xr)))
         );

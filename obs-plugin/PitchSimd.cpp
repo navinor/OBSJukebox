@@ -29,8 +29,7 @@ void inverseC2R(
     float const* r4InvSin, float const* r2cCos, float const* r2cSin
 );
 void analyzeBins(
-    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-    size_t magCount, size_t count
+    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency, size_t count
 );
 void synthesizeBins(
     float const* shiftedMagnitude, float const* shiftedFrequency, float* phaseSum, float* outRe,
@@ -52,8 +51,7 @@ void inverseC2R(
     float const* r4InvSin, float const* r2cCos, float const* r2cSin
 );
 void analyzeBins(
-    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-    size_t magCount, size_t count
+    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency, size_t count
 );
 void synthesizeBins(
     float const* shiftedMagnitude, float const* shiftedFrequency, float* phaseSum, float* outRe,
@@ -228,13 +226,12 @@ void inverseC2R(
 }
 
 void analyzeBins(
-    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-    size_t magCount, size_t count
+    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency, size_t count
 ) {
     static constexpr float kPhaseStep[4] = {0.f, kHalfPi, kPi, kThreeHalfPi};
     for (size_t k = 0; k < count; ++k) {
         float const xr = re[k], xi = im[k];
-        if (k < magCount) magnitude[k] = std::sqrt(xr * xr + xi * xi);
+        magnitude[k] = std::sqrt(xr * xr + xi * xi);
         float const ph = std::atan2(xi, xr);
         float delta = (ph - lastPhase[k]) - kPhaseStep[k & 3u];
         lastPhase[k] = ph;
@@ -827,8 +824,7 @@ void inverseC2R(
 }
 
 void analyzeBins(
-    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency,
-    size_t magCount, size_t count
+    float const* re, float const* im, float* lastPhase, float* magnitude, float* frequency, size_t count
 ) {
     float const kExpArr[4] = {0.f, kHalfPi, kPi, kThreeHalfPi};
     float32x4_t const kExp = vld1q_f32(kExpArr);
@@ -841,15 +837,7 @@ void analyzeBins(
     size_t k = 0;
     for (; k + 4 <= count; k += 4) {
         float32x4_t const xr = vld1q_f32(re + k), xi = vld1q_f32(im + k);
-        if (k + 4 <= magCount) {
-            vst1q_f32(magnitude + k, vsqrtq_f32(vfmaq_f32(vmulq_f32(xi, xi), xr, xr)));
-        }
-        else if (k < magCount) {
-            float tmp[4];
-            vst1q_f32(tmp, vsqrtq_f32(vfmaq_f32(vmulq_f32(xi, xi), xr, xr)));
-            for (size_t j = 0; k + j < magCount; ++j)
-                magnitude[k + j] = tmp[j];
-        }
+        vst1q_f32(magnitude + k, vsqrtq_f32(vfmaq_f32(vmulq_f32(xi, xi), xr, xr)));
         float32x4_t const ph = fastAtan2Vec(xi, xr);
         float32x4_t const lp = vld1q_f32(lastPhase + k);
         vst1q_f32(lastPhase + k, ph);
@@ -861,7 +849,7 @@ void analyzeBins(
     }
     for (; k < count; ++k) {
         float const xr = re[k], xi = im[k];
-        if (k < magCount) magnitude[k] = std::sqrt(xr * xr + xi * xi);
+        magnitude[k] = std::sqrt(xr * xr + xi * xi);
         float const ph = vgetq_lane_f32(fastAtan2Vec(vdupq_n_f32(xi), vdupq_n_f32(xr)), 0);
         float delta = (ph - lastPhase[k]) - kExpArr[k & 3u];
         lastPhase[k] = ph;
