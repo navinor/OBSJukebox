@@ -4,6 +4,8 @@
 #include "Utf8.hpp"
 #include <cstring>
 #include <algorithm>
+#include <memory>
+#include <string_view>
 #if __has_include(<Geode/Geode.hpp>)
     #include <Geode/Geode.hpp>
 #else
@@ -13,7 +15,7 @@ namespace separate_song {
 namespace {
 // Copies at most size-1 bytes without splitting a UTF-8 sequence; the rest of out stays zeroed.
 template <size_t N>
-void copyText(char (&out)[N], std::string const& text) {
+void copyText(char (&out)[N], std::string_view text) {
     size_t length = std::min(text.size(), N - 1);
     if (length < text.size())
         while (length && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80)
@@ -147,7 +149,12 @@ bool Bridge::start() {
 
 void Bridge::publish(Snapshot const& s) {
     if (socket == BAD_SOCKET) return;
-    SongLinkPacket p;
+    auto const timestamp = s.timestamp ? s.timestamp : monotonicNowNs();
+    auto w = write.load(std::memory_order_relaxed);
+    // A dropped stop is never sent again, so a full ring waits for the sender.
+    while (w - read.load(std::memory_order_acquire) >= queueCapacity)
+        std::this_thread::yield();
+    auto& p = *std::construct_at(&queue[w % queueCapacity]);
     p.flags = (s.enabled ? 1 : 0) | (s.playing ? 2 : 0) | (s.looping ? 4 : 0);
     p.epoch = s.epoch;
     p.attempt = s.attempt;
@@ -156,7 +163,7 @@ void Bridge::publish(Snapshot const& s) {
     p.offset = s.offset;
     p.musicVolume = s.musicVolume;
     p.effectsVolume = s.effectsVolume;
-    p.timestamp = s.timestamp ? s.timestamp : monotonicNowNs();
+    p.timestamp = timestamp;
     p.sessionID = processSessionID();
     p.loopStart = s.loopStart;
     p.loopEnd = s.loopEnd;
@@ -177,12 +184,12 @@ void Bridge::publish(Snapshot const& s) {
     // Paths are never shortened: a cut path names the wrong file, so a long one stops playback.
     bool tooLong = s.path.size() >= sizeof(p.path);
     if (!tooLong && validUtf8(s.path)) {
-        std::strncpy(p.path, s.path.c_str(), sizeof(p.path) - 1);
+        std::memcpy(p.path, s.path.data(), s.path.size());
     }
     else {
         p.flags &= ~2u;
         std::memset(p.status, 0, sizeof(p.status));
-        copyText(p.status, std::string(tooLong ? "Song path too long" : "Song path is not UTF-8"));
+        copyText(p.status, tooLong ? "Song path too long" : "Song path is not UTF-8");
         if (tooLong && !longPathLogged) {
 #if __has_include(<Geode/Geode.hpp>)
             geode::log::warn(
@@ -207,11 +214,6 @@ void Bridge::publish(Snapshot const& s) {
         }
 #endif
     }
-    auto w = write.load(std::memory_order_relaxed);
-    // A dropped stop is never sent again, so a full ring waits for the sender.
-    while (w - read.load(std::memory_order_acquire) >= queueCapacity)
-        std::this_thread::yield();
-    queue[w % queueCapacity] = p;
     write.store(w + 1, std::memory_order_release);
     ready.release();
 }

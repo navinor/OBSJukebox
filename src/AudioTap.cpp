@@ -119,6 +119,7 @@ struct Tap {
             sequence += (frames + 511) / 512;
             return;
         }
+        unsigned pushed = 0;
         for (unsigned start = 0; start < frames; start += 512) {
             auto w = write.load(std::memory_order_relaxed);
             if (w - read.load(std::memory_order_acquire) >= capacity) {
@@ -133,14 +134,11 @@ struct Tap {
             p.stream = stream;
             p.sessionID = processSessionID();
             p.timestamp = timestamp + framesToNs(start, rate);
-            for (unsigned i = 0; i < p.frames; ++i) {
-                auto stereo = downmixStereo(input + (start + i) * channels, channels);
-                p.samples[i * 2] = stereo[0];
-                p.samples[i * 2 + 1] = stereo[1];
-            }
+            downmixStereo(input + size_t(start) * channels, p.samples, p.frames, channels);
             write.store(w + 1, std::memory_order_release);
-            ready.release();
+            ++pushed;
         }
+        if (pushed) ready.release(pushed);
     }
 
     static FMOD_RESULT F_CALL render(

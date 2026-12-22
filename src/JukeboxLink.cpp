@@ -16,6 +16,8 @@
 #include <chrono>
 #include <filesystem>
 #include <cctype>
+#include <charconv>
+#include <memory>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -112,7 +114,7 @@ std::optional<asp::fs::Path> utf8Path(std::string_view path) {
 class FileCache {
     struct Entry {
         bool exists = false;
-        matjson::Value json;
+        std::shared_ptr<matjson::Value const> json;
         bool pending = false;
         Clock::time_point checked{}, used{};
     };
@@ -148,11 +150,12 @@ class FileCache {
                 jobs.pop_front();
             }
             bool present = false;
-            std::optional<matjson::Value> parsed;
+            std::shared_ptr<matjson::Value const> parsed;
             if (auto path = utf8Path(job.first)) {
                 if (job.second) {
                     auto result = file::readJson(*path);
-                    if (result && result.unwrap().isObject()) parsed = result.unwrap();
+                    if (result && result.unwrap().isObject())
+                        parsed = std::make_shared<matjson::Value const>(std::move(result.unwrap()));
                 }
                 else {
                     // asp's metadata opens the file and reads any reparse point, such as a
@@ -166,7 +169,7 @@ class FileCache {
             std::lock_guard lock(mutex);
             auto& entry = entries[job.first];
             entry.exists = present;
-            if (parsed) entry.json = std::move(*parsed);
+            if (parsed) entry.json = std::move(parsed);
             entry.pending = false;
             entry.checked = Clock::now();
         }
@@ -193,7 +196,7 @@ public:
         return found != entries.end() && found->second.checked != Clock::time_point{};
     }
 
-    std::pair<bool, matjson::Value> get(std::string const& path, bool json = false) {
+    std::pair<bool, std::shared_ptr<matjson::Value const>> get(std::string const& path, bool json = false) {
         if (path.empty()) return {};
         std::lock_guard lock(mutex);
         auto now = Clock::now();
@@ -205,7 +208,7 @@ public:
             jobs.emplace_back(path, json);
             wake.notify_one();
         }
-        return {entry.exists, entry.json};
+        return {entry.exists, json ? entry.json : nullptr};
     }
 };
 
@@ -249,21 +252,37 @@ matjson::Value saved() {
     return Mod::get()->getSavedValue<matjson::Value>("obs-selections", matjson::Value::object());
 }
 
+std::unordered_map<int, Choice>& selections() {
+    static bool loaded = false;
+    static std::unordered_map<int, Choice> map;
+    if (!loaded) {
+        loaded = true;
+        auto data = saved();
+        if (data.isObject()) {
+            for (auto const& [k, v] : data) {
+                int id = 0;
+                auto [ptr, ec] = std::from_chars(k.data(), k.data() + k.size(), id);
+                if (ec != std::errc{} || ptr != k.data() + k.size()) continue;
+                Choice c{
+                    id,
+                    static_cast<int>(v["offset"].asInt().unwrapOr(0)),
+                    v["uid"].asString().unwrapOr(""),
+                    v["name"].asString().unwrapOr("OBS song"),
+                    v["path"].asString().unwrapOr(""),
+                    v["original"].asBool().unwrapOr(false)
+                };
+                if (!c.uid.empty()) map.emplace(id, std::move(c));
+            }
+        }
+    }
+    return map;
+}
+
 std::optional<Choice> choice(int id) {
-    auto data = saved();
-    auto k = std::to_string(id);
-    if (!data.contains(k)) return std::nullopt;
-    auto const& v = data[k];
-    Choice c{
-        id,
-        static_cast<int>(v["offset"].asInt().unwrapOr(0)),
-        v["uid"].asString().unwrapOr(""),
-        v["name"].asString().unwrapOr("OBS song"),
-        v["path"].asString().unwrapOr(""),
-        v["original"].asBool().unwrapOr(false)
-    };
-    if (c.uid.empty()) return std::nullopt;
-    return c;
+    auto const& map = selections();
+    auto found = map.find(id);
+    if (found == map.end()) return std::nullopt;
+    return found->second;
 }
 
 void store(Choice const& c) {
@@ -272,6 +291,8 @@ void store(Choice const& c) {
         {{"uid", c.uid}, {"name", c.name}, {"path", c.path}, {"offset", c.offset}, {"original", c.original}}
     );
     Mod::get()->setSavedValue("obs-selections", data);
+    if (c.uid.empty()) selections().erase(c.id);
+    else selections().insert_or_assign(c.id, c);
     invalidate(c.id);
 }
 
@@ -279,6 +300,7 @@ void clear(int id) {
     auto data = saved();
     data.erase(std::to_string(id));
     Mod::get()->setSavedValue("obs-selections", data);
+    selections().erase(id);
     invalidate(id);
 }
 
@@ -286,7 +308,16 @@ std::string manifestPath(int id) {
     return (base() / "manifest" / fmt::format("{}.json", id)).string();
 }
 
-matjson::Value manifest(int id) {
+matjson::Value const& emptyJson() {
+    static matjson::Value const empty = matjson::Value::object();
+    return empty;
+}
+
+matjson::Value const& manifestRef(std::shared_ptr<matjson::Value const> const& m) {
+    return m ? *m : emptyJson();
+}
+
+std::shared_ptr<matjson::Value const> manifest(int id) {
     if (!cellLayoutMatches()) return {};
     return files().get(manifestPath(id), true).second;
 }
@@ -325,8 +356,8 @@ std::string originalPath(int id) {
     return CCFileUtils::get()->fullPathForFilename(name.c_str(), false);
 }
 
-Choice resolved(Choice c) {
-    auto meta = find(manifest(c.id), c.uid, c.original);
+Choice resolved(Choice c, matjson::Value const& m) {
+    auto meta = find(m, c.uid, c.original);
     if (meta.isObject()) {
         c.name = meta["name"].asString().unwrapOr(c.name);
         c.offset = static_cast<int>(meta["offset"].asInt().unwrapOr(c.offset));
@@ -341,6 +372,11 @@ Choice resolved(Choice c) {
     if (c.original && (c.path.empty() || (files().known(c.path) && !exists(c.path))))
         c.path = originalPath(c.id);
     return c;
+}
+
+Choice resolved(Choice c) {
+    auto m = manifest(c.id);
+    return resolved(std::move(c), manifestRef(m));
 }
 
 int songID(GJGameLevel* level) {
@@ -390,7 +426,8 @@ std::string download(Choice c, bool retry) {
     if (c.original && c.id > 0) MusicDownloadManager::sharedState()->downloadSong(c.id);
     else if (c.original) request = {false, "Original song file missing."};
     else if ([&] {
-                 auto locals = manifest(c.id)["locals"];
+                 auto m = manifest(c.id);
+                 auto const& locals = manifestRef(m)["locals"];
                  if (!locals.isArray()) return false;
                  for (auto const& local : locals.asArray().unwrap())
                      if (local["unique_id"].asString().unwrapOr("") == c.uid) return true;
@@ -406,8 +443,7 @@ std::string download(Choice c, bool retry) {
     return requests[k].error;
 }
 
-Choice active(int id) {
-    auto m = manifest(id);
+Choice active(int id, matjson::Value const& m) {
     auto uid = m["active"].asString().unwrapOr("");
     auto v = find(m, uid);
     bool original = uid.empty() || uid == m["default"]["unique_id"].asString().unwrapOr("");
@@ -431,10 +467,12 @@ CachedPlayback& forPlayback(int id) {
         return found->second;
     CachedPlayback value;
     value.read = now;
-    value.game = active(id);
+    auto m = manifest(id);
+    auto const& data = manifestRef(m);
+    value.game = active(id, data);
     value.normalizedGamePath = normalizedMusicPath(value.game.path);
     if (auto picked = choice(id)) {
-        value.obs = resolved(*picked);
+        value.obs = resolved(*picked, data);
         value.obsReady = exists(value.obs->path);
         if (value.obsReady) requests.erase(key(id, value.obs->uid));
     }

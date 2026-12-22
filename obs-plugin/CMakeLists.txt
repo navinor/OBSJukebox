@@ -5,8 +5,11 @@ if(APPLE)
 endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_library(separate-song MODULE separate-song.cpp Decoder.cpp PitchSimd.cpp UpdateNotice.cpp
-  UpdateNoticePlatform.cpp ../src/UpdateRules.cpp)
+add_library(separate-song MODULE separate-song.cpp Decoder.cpp PitchSimd.cpp PitchSimdAvx.cpp
+  UpdateNotice.cpp UpdateNoticePlatform.cpp ../src/UpdateRules.cpp)
+if(MSVC)
+  set_source_files_properties(PitchSimdAvx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+endif()
 # The plugin shows its release version in the source properties. mod.json is the release's single
 # source of truth, so read the version from it here rather than duplicating the number in the code.
 set(OBS_JUKEBOX_VERSION "dev")
@@ -46,7 +49,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_include_directories(separate-song PRIVATE ${CURL_INCLUDE_DIRS})
   find_package(Threads REQUIRED)
   target_link_libraries(separate-song PRIVATE PkgConfig::LIBOBS PkgConfig::GIO Threads::Threads ${CMAKE_DL_LIBS} m)
-  target_compile_options(separate-song PRIVATE $<$<CONFIG:Release>:-O2> -Wall -Wextra)
+  target_compile_options(separate-song PRIVATE -Wall -Wextra)
   # Relative to OBS's per-user plugins/ folder, the same path scripts/install-linux.sh installs to.
   install(TARGETS separate-song LIBRARY DESTINATION separate-song/bin/64bit)
 else()

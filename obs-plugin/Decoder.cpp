@@ -30,6 +30,7 @@ bool indexMp3(ma_decoder& decoder, ma_uint32 wanted, ma_uint64& lengthFrames) tr
     };
 
     std::vector<Frame> frames;
+    frames.reserve(8192);
     ma_uint64 totalPcm = 0;
     for (;;) {
         ma_uint64 const bytePos = mp3.streamCursor - mp3.dataSize;

@@ -24,7 +24,7 @@ jobs:
         timeout-minutes: 8
         with:
           packages: libobs-dev libcurl4-openssl-dev libglib2.0-dev pkg-config xvfb libgl1-mesa-dri python3-tk ccache zsh
-      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           key: ${{ github.job }}-${{ runner.os }}-${{ hashFiles('scripts/dependencies.lock.json') }}
           restore-keys: ${{ github.job }}-${{ runner.os }}-

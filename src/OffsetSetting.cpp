@@ -10,6 +10,8 @@ using namespace geode::prelude;
 namespace separate_song::offset_setting {
 namespace {
 std::string selectedLevel;
+double cachedValue = 0.0;
+bool cacheReady = false;
 
 class OffsetNode final : public SettingValueNodeV3<OffsetSetting> {
     geode::Label* m_levelLabel = nullptr;
@@ -128,14 +130,35 @@ void selectLevel(std::string name) {
 void initialize() {
     auto result = Mod::get()->registerCustomSettingType("obs-offset", OffsetSetting::parse);
     if (!result) log::error("Could not register OBS offset setting: {}", result.unwrapErr());
+    SettingChangedEventV3(Mod::get(), "offset")
+        .listen([](std::shared_ptr<SettingV3> setting) {
+            if (auto offset = std::dynamic_pointer_cast<OffsetSetting>(setting)) {
+                cachedValue = offset->getValue();
+                cacheReady = true;
+            }
+        })
+        .leak();
+    if (auto setting = get()) {
+        cachedValue = setting->getValue();
+        cacheReady = true;
+    }
 }
 
 double value() {
-    auto setting = get();
-    return setting ? setting->getValue() : 0.0;
+    if (cacheReady) return cachedValue;
+    if (auto setting = get()) {
+        cachedValue = setting->getValue();
+        cacheReady = true;
+        return cachedValue;
+    }
+    return 0.0;
 }
 
 void setValue(double value) {
-    if (auto setting = get()) setting->setValue(value);
+    if (auto setting = get()) {
+        setting->setValue(value);
+        cachedValue = setting->getValue();
+        cacheReady = true;
+    }
 }
 } // namespace separate_song::offset_setting

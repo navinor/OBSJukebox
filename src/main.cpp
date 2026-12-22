@@ -22,7 +22,7 @@
 #include "MonotonicClock.hpp"
 #include <array>
 #include <map>
-#include <set>
+#include <string_view>
 #include <unordered_map>
 #include <span>
 #include <chrono>
@@ -40,12 +40,15 @@ static bool loadingOffset = false;
 static bool enabled = true;
 static bool pitchJustObs = false;
 
+static_assert(SONG_LINK_MAX_CHANNELS <= 64);
+
 struct MusicVoice {
     Snapshot snapshot;
     jukebox_link::MusicSource source;
     FMOD::Channel* channel = nullptr;
     FMOD::Sound* sound = nullptr;
     double duration = 0;
+    bool durationValid = false;
     bool loop = false, scheduledStop = false, continuing = false, explicitlyStopped = false,
          dontReset = false;
     bool rateStopped = false;
@@ -62,6 +65,7 @@ static void cancelVoice(int id, bool stopped = true) {
     if (auto it = voices.find(id); it != voices.end()) {
         it->second.continuing = false;
         it->second.duration = 0;
+        it->second.durationValid = false;
         it->second.explicitlyStopped = stopped;
         it->second.snapshot.epoch = ++nextEpoch;
     }
@@ -75,49 +79,42 @@ static void clearVoiceFade(FMOD::Channel* channel) {
         }
 }
 
-static bool channelPaused(FMOD::Channel* channel) {
-    bool paused = false;
-    if (channel->getPaused(&paused) != FMOD_OK || paused) return true;
-    FMOD::ChannelGroup* group = nullptr;
-    channel->getChannelGroup(&group);
-    for (int depth = 0; group && depth < 16; ++depth) {
-        if (group->getPaused(&paused) != FMOD_OK || paused) return true;
-        FMOD::ChannelGroup* parent = nullptr;
-        if (group->getParentGroup(&parent) != FMOD_OK || parent == group) break;
-        group = parent;
-    }
-    return false;
-}
+struct ChannelMotion {
+    std::optional<double> rate;
+    bool paused = true;
+};
 
-static std::optional<double> channelRate(FMOD::Channel* channel, FMOD::Sound* sound) {
-    std::optional<float> base, frequency;
+static ChannelMotion sampleChannelMotion(FMOD::Channel* channel, std::optional<float> base) {
+    std::optional<float> frequency;
     float value = 0.f;
-    if (sound->getDefaults(&value, nullptr) == FMOD_OK) base = value;
-    value = 0.f;
     if (channel->getFrequency(&value) == FMOD_OK) frequency = value;
     std::array<std::optional<float>, 17> pitches{};
     size_t count = 0;
     value = 1.f;
     if (channel->getPitch(&value) == FMOD_OK) pitches[count++] = value;
+    bool paused = false;
+    if (channel->getPaused(&paused) != FMOD_OK) paused = true;
     FMOD::ChannelGroup* group = nullptr;
     channel->getChannelGroup(&group);
     for (int depth = 0; group && depth < 16; ++depth) {
         value = 1.f;
         if (group->getPitch(&value) == FMOD_OK) pitches[count++] = value;
+        if (!paused) {
+            bool groupPaused = false;
+            if (group->getPaused(&groupPaused) != FMOD_OK || groupPaused) paused = true;
+        }
         FMOD::ChannelGroup* parent = nullptr;
         if (group->getParentGroup(&parent) != FMOD_OK || parent == group) break;
         group = parent;
     }
-    return sampledMusicRate(base, frequency, std::span(pitches.data(), count));
+    return {sampledMusicRate(base, frequency, std::span(pitches.data(), count)), paused};
 }
 
 // Dated with the effects group's DSP clock, the tap's timeline. The music group's clock drifts
 // from it: a paused group's clock stops, and GD pauses effects alone when in the background.
 static std::optional<std::pair<double, uint64_t>> playbackPosition(
-    FMOD::Channel* channel, FMOD::Sound* sound, FMOD::ChannelGroup* effects
+    FMOD::Channel* channel, float soundRate, FMOD::ChannelGroup* effects
 ) {
-    float soundRate = 0.f;
-    sound->getDefaults(&soundRate, nullptr);
     auto unit = soundRate > 0 ? FMOD_TIMEUNIT_PCM : FMOD_TIMEUNIT_MS;
     unsigned position = 0;
     unsigned long long clock = 0, after = 0;
@@ -132,19 +129,21 @@ static std::optional<std::pair<double, uint64_t>> playbackPosition(
     return std::pair{seconds, wall.value_or(monotonicNowNs())};
 }
 
-static void sampleEnvelope(MusicVoice& voice, FMOD::Channel* channel, unsigned sampleRate) {
+static void sampleEnvelope(
+    MusicVoice& voice, FMOD::Channel* channel, unsigned sampleRate, unsigned long long clock,
+    unsigned long long end
+) {
     auto& out = voice.snapshot;
     float volume = 1.f;
     channel->getVolume(&volume);
-    unsigned long long clock = 0;
-    channel->getDSPClock(nullptr, &clock);
     unsigned count = 0;
     if (channel->getFadePoints(&count, nullptr, nullptr) == FMOD_OK && count) {
         count = std::min(count, 128u);
         // FMOD also reads count as the arrays' capacity (checked against GD's FMOD 2.02).
-        std::vector<unsigned long long> clocks(count);
-        std::vector<float> gains(count);
+        std::array<unsigned long long, 128> clocks;
+        std::array<float, 128> gains;
         if (channel->getFadePoints(&count, clocks.data(), gains.data()) == FMOD_OK) {
+            count = std::min(count, 128u);
             voice.fadePoints.clear();
             for (unsigned i = 0; i < count; ++i)
                 voice.fadePoints.push_back({clocks[i], gains[i]});
@@ -155,8 +154,6 @@ static void sampleEnvelope(MusicVoice& voice, FMOD::Channel* channel, unsigned s
     out.triggerGain = finiteMusicGain(finiteMusicGain(volume) * voice.lastFade);
     out.fadeCount = 0;
     if (!sampleRate || !out.playing) return;
-    unsigned long long start = 0, end = 0;
-    channel->getDelay(&start, &end, nullptr);
     auto limit = end > clock ? out.fades.size() - 2 : out.fades.size(); // room for the stop below
     for (auto const& point : voice.fadePoints) {
         if (point.clock <= clock || (end && point.clock >= end)) continue;
@@ -225,19 +222,35 @@ static std::vector<uint64_t>& followedShifters() {
     return followed;
 }
 
-static void follow(StageList const& list) {
-    for (unsigned i = 0; i < list.count; ++i)
-        followedShifters().push_back(list.stages[i].instance);
+static std::unordered_map<FMOD::DSP*, WetDry>& mutedShifters() {
+    static std::unordered_map<FMOD::DSP*, WetDry> muted;
+    return muted;
 }
 
 static bool muteInGame() {
     return enabled && pitchJustObs;
 }
 
+static bool needShifterControl() {
+    return muteInGame() || !mutedShifters().empty();
+}
+
+static void follow(StageList const& list) {
+    if (!needShifterControl()) return;
+    auto& followed = followedShifters();
+    for (unsigned i = 0; i < list.count; ++i)
+        followed.push_back(list.stages[i].instance);
+}
+
 static void setHeardInGame() {
-    static std::unordered_map<FMOD::DSP*, WetDry> muted;
     auto& walked = walkedShifters();
     auto& followed = followedShifters();
+    if (!needShifterControl() || walked.empty()) {
+        walked.clear();
+        followed.clear();
+        return;
+    }
+    auto& muted = mutedShifters();
     std::sort(walked.begin(), walked.end());
     walked.erase(std::unique(walked.begin(), walked.end()), walked.end());
     for (auto* dsp : walked) {
@@ -258,15 +271,18 @@ static void setHeardInGame() {
 }
 
 static void observeDsps(FMOD::ChannelControl* control, int below, std::vector<ObservedDsp>& out) {
+    bool const track = needShifterControl();
+    if (!track && below <= 0) return;
     int total = 0;
     if (!control || control->getNumDSPs(&total) != FMOD_OK) return;
-    for (int i = total - 1; i >= 0; --i) {
+    int const start = track ? total - 1 : std::min(total, below) - 1;
+    for (int i = start; i >= 0; --i) {
         FMOD::DSP* dsp = nullptr;
         FMOD_DSP_TYPE type = FMOD_DSP_TYPE_UNKNOWN;
         if (control->getDSP(i, &dsp) != FMOD_OK || !dsp || dsp->getType(&type) != FMOD_OK ||
             type != FMOD_DSP_TYPE_PITCHSHIFT)
             continue;
-        walkedShifters().push_back(dsp);
+        if (track) walkedShifters().push_back(dsp);
         if (i >= below) continue;
         bool bypass = false, active = false;
         float pitch = 1.f, fft = 0.f;
@@ -289,6 +305,7 @@ static void observeGroupChain(FMOD::ChannelGroup* group, std::vector<ObservedDsp
 }
 
 static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
+    if (engine->m_channelIDToDSP.empty()) return false;
     for (auto const& [id, dsp] : engine->m_channelIDToDSP)
         if (uint64_t(reinterpret_cast<uintptr_t>(dsp)) == instance) return true;
     return false;
@@ -297,7 +314,7 @@ static bool ownedByGame(FMODAudioEngine* engine, uint64_t instance) {
 struct EffectPick {
     StageList stages;
     FMOD::Channel* channel = nullptr;
-    std::vector<FMOD::Channel*> audible;
+    std::vector<FMOD::Channel*>& audible;
 };
 
 static void observeEffectShifts(
@@ -308,9 +325,10 @@ static void observeEffectShifts(
     auto shifts = [&](FMOD::ChannelControl* control) {
         observed.clear();
         observeDsps(control, take ? INT_MAX : 0, observed);
-        std::erase_if(observed, [&](ObservedDsp const& dsp) {
-            return ownedByGame(engine, dsp.instance);
-        });
+        if (!observed.empty() && !engine->m_channelIDToDSP.empty())
+            std::erase_if(observed, [&](ObservedDsp const& dsp) {
+                return ownedByGame(engine, dsp.instance);
+            });
         auto stages = pitchStages(observed);
         follow(stages);
         return stages;
@@ -351,38 +369,58 @@ static void warnStageOverflow() {
     log::warn("more than 8 pitch shifters; OBS applies the first 8");
 }
 
-static void sampleGroupStages() {
+static void sampleGroupStages(std::optional<int> knownTap = std::nullopt, bool sfxOnly = false) {
     static StageList keptEffects;
     static std::vector<FMOD::Channel*> heard;
+    static std::vector<FMOD::Channel*> audibleScratch;
     static uint16_t effectRun = 0;
-    state.stages = {};
-    state.stageCount = 0;
+    if (!sfxOnly) {
+        state.stages = {};
+        state.stageCount = 0;
+    }
     state.effectsStages = {};
     state.effectsStageCount = 0;
     auto engine = FMODAudioEngine::get();
     if (!engine || !engine->m_system) return;
     auto& observed = dspScratch();
-    observed.clear();
-    observeGroupChain(engine->m_backgroundMusicChannel, observed);
-    auto music = pitchStages(observed);
-    follow(music);
-    state.stages = music.stages;
-    state.stageCount = music.count;
-    if (music.overflow) warnStageOverflow();
+    bool const track = needShifterControl();
+    if (!sfxOnly) {
+        observed.clear();
+        observeGroupChain(engine->m_backgroundMusicChannel, observed);
+        auto music = pitchStages(observed);
+        follow(music);
+        state.stages = music.stages;
+        state.stageCount = music.count;
+        if (music.overflow) warnStageOverflow();
+    }
+    else if (track) {
+        auto& followed = followedShifters();
+        for (unsigned i = 0; i < state.stageCount; ++i)
+            followed.push_back(state.stages[i].instance);
+    }
     observed.clear();
     if (!engine->m_globalChannel) return;
-    auto const tap = audio_tap::dspIndex();
+    auto const tap = knownTap ? knownTap : audio_tap::dspIndex();
     bool const take = tap && muteInGame();
-    EffectPick pick;
-    observeEffectShifts(engine, engine->m_globalChannel, take, pick);
-    bool const playedBefore = std::any_of(pick.audible.begin(), pick.audible.end(), [](auto* c) {
-        return std::find(heard.begin(), heard.end(), c) != heard.end();
-    });
-    if (!take || !pick.stages.count) keptEffects = {};
-    else if (playedBefore) keptEffects = effectStages(pick.stages, keptEffects);
-    else keptEffects = freshStages(pick.stages, effectRun = nextRun(effectRun));
-    heard = take ? std::move(pick.audible) : std::vector<FMOD::Channel*>{};
-    if (keptEffects.overflow) warnStageOverflow();
+    if (track) {
+        audibleScratch.clear();
+        EffectPick pick{{}, nullptr, audibleScratch};
+        observeEffectShifts(engine, engine->m_globalChannel, take, pick);
+        bool const playedBefore =
+            std::any_of(audibleScratch.begin(), audibleScratch.end(), [](auto* c) {
+                return std::find(heard.begin(), heard.end(), c) != heard.end();
+            });
+        if (!take || !pick.stages.count) keptEffects = {};
+        else if (playedBefore) keptEffects = effectStages(pick.stages, keptEffects);
+        else keptEffects = freshStages(pick.stages, effectRun = nextRun(effectRun));
+        if (take) heard.swap(audibleScratch);
+        else heard.clear();
+        if (keptEffects.overflow) warnStageOverflow();
+    }
+    else {
+        keptEffects = {};
+        heard.clear();
+    }
     observed.clear();
     for (unsigned i = 0; i < keptEffects.count; ++i) {
         auto const& stage = keptEffects.stages[i];
@@ -397,8 +435,11 @@ static void sampleGroupStages() {
         parent != engine->m_globalChannel)
         observeGroupChain(parent, observed);
     auto effects = pitchStages(observed);
-    for (unsigned i = keptEffects.count; i < effects.count; ++i)
-        followedShifters().push_back(effects.stages[i].instance);
+    if (track) {
+        auto& followed = followedShifters();
+        for (unsigned i = keptEffects.count; i < effects.count; ++i)
+            followed.push_back(effects.stages[i].instance);
+    }
     state.effectsStages = effects.stages;
     state.effectsStageCount = effects.count;
     if (effects.overflow) warnStageOverflow();
@@ -442,30 +483,36 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     if (!channel || channel->isPlaying(&live) != FMOD_OK || !live ||
         channel->getCurrentSound(&sound) != FMOD_OK || sound != music.m_sound)
         return false;
-    auto sampled = playbackPosition(channel, sound, engine->m_globalChannel);
+    auto existing = voices.find(id);
+    std::string_view const filePath(music.m_filePath.c_str(), music.m_filePath.size());
+    bool const newVoice = existing == voices.end() || existing->second.channel != channel ||
+        existing->second.sound != sound || existing->second.source.path != filePath ||
+        existing->second.engineChannelID != music.m_channelID || existing->second.continuing;
+    float baseFrequency = 0.f;
+    bool const hasBaseFrequency = sound->getDefaults(&baseFrequency, nullptr) == FMOD_OK;
+    if (!hasBaseFrequency) baseFrequency = 0.f;
+    auto sampled = playbackPosition(channel, baseFrequency, engine->m_globalChannel);
     if (!sampled) return false;
     auto [position, sampleTime] = *sampled;
-    auto& voice = voices[id];
+    auto& voice = existing != voices.end() ? existing->second : voices[id];
     auto& out = voice.snapshot;
     auto const previousTimestamp = out.timestamp;
     auto const previousPosition = out.position;
     auto const previousRate = out.rate;
     auto const previousPlaying = out.playing;
     auto const previousPath = out.path;
-    bool newVoice = voice.channel != channel || voice.sound != sound ||
-        voice.source.path != std::string(music.m_filePath) ||
-        voice.engineChannelID != music.m_channelID || voice.continuing;
     if (newVoice) {
         voice.fadePoints.clear();
         voice.lastFade = 1.f;
         voice.explicitlyStopped = false;
+        voice.source.path.assign(filePath);
     }
     voice.engineChannelID = music.m_channelID;
     voice.dontReset = music.m_dontReset;
     voice.channel = channel;
     voice.sound = sound;
     voice.continuing = false;
-    voice.source = {std::string(music.m_filePath)};
+    voice.source.extraIDs.clear();
     auto& observed = dspScratch();
     observed.clear();
     observeDsps(channel, INT_MAX, observed);
@@ -484,21 +531,25 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     out.channelID = id;
     out.timestamp = sampleTime;
     out.position = position;
-    auto const rate = channelRate(channel, sound);
-    voice.rateStopped = !rate;
-    out.rate = rate.value_or(
+    auto const motion =
+        sampleChannelMotion(channel, hasBaseFrequency ? std::optional(baseFrequency) : std::nullopt);
+    voice.rateStopped = !motion.rate;
+    out.rate = motion.rate.value_or(
         previousRate > 0 && std::isfinite(previousRate) ? std::min(previousRate, 16.) : 1.
     );
-    out.playing = !voice.rateStopped && !channelPaused(channel);
+    out.playing = !voice.rateStopped && !motion.paused;
     double elapsed = previousTimestamp && sampleTime >= previousTimestamp ?
         (sampleTime - previousTimestamp) / 1e9 :
         0.;
     if (newVoice || !previousTimestamp ||
         musicPositionJump(previousPosition, out.position, previousPlaying ? elapsed : 0., previousRate))
         out.epoch = ++nextEpoch;
-    unsigned duration = 0;
-    sound->getLength(&duration, FMOD_TIMEUNIT_MS);
-    voice.duration = duration / 1000.0;
+    if (newVoice || !voice.durationValid) {
+        unsigned duration = 0;
+        sound->getLength(&duration, FMOD_TIMEUNIT_MS);
+        voice.duration = duration / 1000.0;
+        voice.durationValid = true;
+    }
     int loops = 0;
     FMOD_MODE mode = FMOD_DEFAULT;
     bool const loopMode =
@@ -509,9 +560,8 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     out.loopStart = 0;
     out.loopEnd = 0;
     unsigned loopStart = 0, loopEnd = 0;
-    float baseFrequency = 0.f;
-    if (loopMode && (mode & FMOD_LOOP_NORMAL) && loops == -1 &&
-        sound->getDefaults(&baseFrequency, nullptr) == FMOD_OK && baseFrequency > 0 &&
+    if (loopMode && (mode & FMOD_LOOP_NORMAL) && loops == -1 && hasBaseFrequency &&
+        baseFrequency > 0 &&
         channel->getLoopPoints(&loopStart, FMOD_TIMEUNIT_PCM, &loopEnd, FMOD_TIMEUNIT_PCM) == FMOD_OK &&
         loopEnd >= loopStart) {
         out.looping = true;
@@ -524,7 +574,7 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     channel->getDSPClock(nullptr, &parentClock);
     if ((start && parentClock < start) || (end && parentClock >= end)) out.playing = false;
     voice.scheduledStop = stops && end != 0;
-    sampleEnvelope(voice, channel, engine->m_sampleRate);
+    sampleEnvelope(voice, channel, engine->m_sampleRate, parentClock, end);
     auto groupGain = backgroundMusicGain(
         engine->m_musicFadeStart, engine->m_backgroundMusicFade, engine->m_audioState.m_elapsed
     );
@@ -566,12 +616,12 @@ static void sampleMusic(PlayLayer* play) {
     state.song.clear();
     auto engine = FMODAudioEngine::get();
     if (!engine) return;
-    std::set<int> seen;
+    uint64_t seenMask = 0;
     for (auto& [id, music] : engine->m_fmodMusic)
-        if (sampleChannel(engine, id, music, play)) seen.insert(id);
+        if (sampleChannel(engine, id, music, play) && id >= 0 && id < 64) seenMask |= 1ull << id;
     for (auto it = voices.begin(); it != voices.end();) {
         auto& [id, voice] = *it;
-        if (seen.contains(id)) {
+        if (id >= 0 && id < 64 && (seenMask & (1ull << id))) {
             ++it;
             continue;
         }
@@ -661,11 +711,13 @@ static void sampleMusicOutsideLevels() {
     else playingSongs.reset();
     auto engine = FMODAudioEngine::get();
     if (!engine) return;
-    std::set<int> seen;
+    uint64_t seenMask = 0;
     for (auto& [id, music] : engine->m_fmodMusic)
-        if (sampleChannel(engine, id, music, editor)) seen.insert(id);
+        if (sampleChannel(engine, id, music, editor) && id >= 0 && id < 64) seenMask |= 1ull << id;
     for (auto it = voices.begin(); it != voices.end();)
-        it = seen.contains(it->first) ? std::next(it) : endVoice(it, now);
+        it = (it->first >= 0 && it->first < 64 && (seenMask & (1ull << it->first))) ?
+            std::next(it) :
+            endVoice(it, now);
     publish("Ready", false);
 }
 
@@ -753,17 +805,21 @@ class $modify(SeparateSongMusicEvents, FMODAudioEngine) {
             minInterval,
             sfxGroup
         );
-        if (audio_tap::dspIndex() && muteInGame()) {
-            auto const before = state.effectsStages;
-            auto const count = state.effectsStageCount;
-            sampleGroupStages();
-            setHeardInGame();
-            auto same = [](PitchStage const& a, PitchStage const& b) {
-                return a.pitch == b.pitch && a.fft == b.fft && a.instance == b.instance;
-            };
-            if (count != state.effectsStageCount ||
-                !std::equal(before.begin(), before.begin() + count, state.effectsStages.begin(), same))
-                sendState(state.status, state.playing);
+        if (muteInGame()) {
+            if (auto const tap = audio_tap::dspIndex()) {
+                auto const before = state.effectsStages;
+                auto const count = state.effectsStageCount;
+                sampleGroupStages(tap, true);
+                setHeardInGame();
+                auto same = [](PitchStage const& a, PitchStage const& b) {
+                    return a.pitch == b.pitch && a.fft == b.fft && a.instance == b.instance;
+                };
+                if (count != state.effectsStageCount ||
+                    !std::equal(
+                        before.begin(), before.begin() + count, state.effectsStages.begin(), same
+                    ))
+                    sendState(state.status, state.playing);
+            }
         }
         return id;
     }

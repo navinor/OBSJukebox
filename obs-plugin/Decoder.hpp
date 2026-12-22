@@ -58,6 +58,7 @@ class Decoder {
     std::unique_ptr<WindowsMediaDecoder> windowsDecoder;
 #endif
     std::array<float, 16384> cache{};
+    size_t readPos = 0;
     size_t count = 0;
     double phase = 0;
     bool unexpectedStarvation = false;
@@ -99,6 +100,7 @@ public:
         lengthFrames = 0;
         opened = false;
         seekValid = false;
+        readPos = 0;
         count = 0;
         phase = 0;
         position = 0;
@@ -217,12 +219,14 @@ public:
 #ifdef OBS_JUKEBOX_QA
         testFailedSeek |= testFailOnNextSeek.exchange(false);
         if (testFailedSeek) {
+            readPos = 0;
             count = 0;
             seekValid = false;
             return false;
         }
         if (testStarveOnNextSeek.exchange(false)) {
             testStarved = true;
+            readPos = 0;
             count = 0;
             phase = 0;
             seekValid = false;
@@ -230,15 +234,17 @@ public:
         ++testSeekCount;
 #endif
         // position is phase within the retained PCM window, not the backend's read-ahead cursor.
-        double cachedStart = position - phase / 48000.;
+        double cachedStart = position - (double(readPos) + phase) / 48000.;
         double cachedPhase = (seconds - cachedStart) * 48000.;
         if (seekValid && std::isfinite(cachedPhase) && cachedPhase >= 0 &&
             cachedPhase < double(count)) {
-            phase = cachedPhase;
+            readPos = size_t(cachedPhase);
+            phase = cachedPhase - double(readPos);
             position = seconds;
             error.clear();
             return true;
         }
+        readPos = 0;
         count = 0;
         phase = 0;
         seekValid = false;
@@ -269,56 +275,88 @@ public:
 
     void render(float* output, size_t frames, double rate) {
         unexpectedStarvation = false;
+        if (!frames) return;
         if (!opened || !seekValid) {
             std::fill_n(output, frames * 2, 0.f);
             return;
         }
-        size_t consumed = std::min(count, size_t(phase));
+        size_t const cacheFrames = cache.size() / 2;
+        size_t available = count - readPos;
+        size_t const consumed = phase >= double(available) ? available : size_t(phase);
         if (consumed) {
-            std::memmove(
-                cache.data(), cache.data() + consumed * 2, (count - consumed) * 2 * sizeof(float)
-            );
-            count -= consumed;
+            readPos += consumed;
+            available -= consumed;
             phase -= consumed;
         }
-        size_t needed = size_t(std::ceil(phase + frames * rate)) + 2;
-        if (count < needed && silence) {
-            auto const pad = size_t(std::min<ma_uint64>(silence, cache.size() / 2 - count));
-            std::fill_n(cache.data() + count * 2, pad * 2, 0.f);
-            count += pad;
-            silence -= pad;
-        }
-        if (count < needed && !silence) {
-            ma_uint64 got = 0;
+        size_t const needed = size_t(std::ceil(phase + frames * rate)) + 2;
+        if (available < needed) {
+            if (readPos && cacheFrames - readPos < needed) {
+                if (available)
+                    std::memmove(
+                        cache.data(), cache.data() + readPos * 2, available * 2 * sizeof(float)
+                    );
+                count = available;
+                readPos = 0;
+            }
+            if (count - readPos < needed && silence) {
+                auto const pad = size_t(std::min<ma_uint64>(silence, cacheFrames - count));
+                std::fill_n(cache.data() + count * 2, pad * 2, 0.f);
+                count += pad;
+                silence -= pad;
+            }
+            if (count - readPos < needed && !silence) {
+                ma_uint64 got = 0;
 #ifdef OBS_JUKEBOX_QA
-            if (!testStarved && !testStarveAllReads.load()) {
+                if (!testStarved && !testStarveAllReads.load()) {
 #endif
 #ifdef _WIN32
-                if (windowsDecoder)
-                    got = windowsDecoder->read(cache.data() + count * 2, cache.size() / 2 - count);
-                else
+                    if (windowsDecoder)
+                        got = windowsDecoder->read(cache.data() + count * 2, cacheFrames - count);
+                    else
 #endif
-                    ma_decoder_read_pcm_frames(
-                        &decoder, cache.data() + count * 2, cache.size() / 2 - count, &got
-                    );
+                        ma_decoder_read_pcm_frames(
+                            &decoder, cache.data() + count * 2, cacheFrames - count, &got
+                        );
 #ifdef OBS_JUKEBOX_QA
-            }
+                }
 #endif
-            count += got;
-        }
-        for (size_t i = 0; i < frames; ++i) {
-            auto at = size_t(phase);
-            // Digital silence is valid PCM. Only a missing frame before the
-            // known end of the file is evidence of a stuck decoder.
-            if (at >= count && hasAudioAt(position + i * rate / 48000.))
-                unexpectedStarvation = true;
-            double blend = phase - at;
-            for (size_t ch = 0; ch < 2; ++ch) {
-                float a = at < count ? cache[at * 2 + ch] : 0,
-                      b = at + 1 < count ? cache[(at + 1) * 2 + ch] : a;
-                output[i * 2 + ch] = float(double(a) + (double(b) - double(a)) * blend);
+                count += got;
             }
-            phase += rate;
+            available = count - readPos;
+        }
+        float const* src = cache.data() + readPos * 2;
+        double const phase0 = phase;
+        double const endPhase = phase0 + double(frames - 1) * rate;
+        if (available >= 2 && phase0 >= 0 && rate >= 0 && std::isfinite(endPhase) &&
+            endPhase >= 0 && endPhase < double(available - 1)) {
+            for (size_t i = 0; i < frames; ++i) {
+                double const p = phase0 + double(i) * rate;
+                auto const at = size_t(p);
+                double const blend = p - double(at);
+                float const a0 = src[at * 2];
+                float const a1 = src[at * 2 + 1];
+                float const b0 = src[at * 2 + 2];
+                float const b1 = src[at * 2 + 3];
+                output[i * 2] = float(double(a0) + (double(b0) - double(a0)) * blend);
+                output[i * 2 + 1] = float(double(a1) + (double(b1) - double(a1)) * blend);
+            }
+            phase = phase0 + double(frames) * rate;
+        }
+        else {
+            for (size_t i = 0; i < frames; ++i) {
+                auto const at = size_t(phase);
+                // Digital silence is valid PCM. Only a missing frame before the
+                // known end of the file is evidence of a stuck decoder.
+                if (at >= available && hasAudioAt(position + i * rate / 48000.))
+                    unexpectedStarvation = true;
+                double const blend = phase - at;
+                for (size_t ch = 0; ch < 2; ++ch) {
+                    float const a = at < available ? src[at * 2 + ch] : 0,
+                                b = at + 1 < available ? src[(at + 1) * 2 + ch] : a;
+                    output[i * 2 + ch] = float(double(a) + (double(b) - double(a)) * blend);
+                }
+                phase += rate;
+            }
         }
         position += frames * rate / 48000.;
     }

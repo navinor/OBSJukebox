@@ -37,7 +37,7 @@
 #endif
 
 namespace link_key {
-inline constexpr uint32_t roundConstants[64] = {
+alignas(16) inline constexpr uint32_t roundConstants[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -78,39 +78,61 @@ inline bool hasShaInstructions() {
     return supported;
 }
 
-// One block with the SHA extensions, as in Intel's reference code: the state is held as ABEF and
+template <int Step>
+LINK_KEY_SHA_TARGET inline void shaNiStep(
+    __m128i& abef, __m128i& cdgh, __m128i const& cur, [[maybe_unused]] __m128i& next,
+    [[maybe_unused]] __m128i& prev
+) {
+    __m128i const scheduled = _mm_add_epi32(
+        cur, _mm_loadu_si128(reinterpret_cast<__m128i const*>(roundConstants + Step * 4))
+    );
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, scheduled);
+    if constexpr (Step >= 3 && Step < 15)
+        next = _mm_sha256msg2_epu32(_mm_add_epi32(next, _mm_alignr_epi8(cur, prev, 4)), cur);
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(scheduled, 0x0E));
+    if constexpr (Step >= 1 && Step < 13) prev = _mm_sha256msg1_epu32(prev, cur);
+}
+
+// Blocks with the SHA extensions, as in Intel's reference code: the state is held as ABEF and
 // CDGH, and each step runs four rounds and extends the message schedule by four words.
-LINK_KEY_SHA_TARGET inline void compressWithShaInstructions(uint32_t* state, uint8_t const* block) {
+LINK_KEY_SHA_TARGET inline void compressBlocksWithShaInstructions(
+    uint32_t* state, uint8_t const* data, size_t count
+) {
     __m128i const byteSwap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
     __m128i const cdab =
         _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<__m128i const*>(state)), 0xB1);
     __m128i const efgh =
         _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<__m128i const*>(state + 4)), 0x1B);
     __m128i abef = _mm_alignr_epi8(cdab, efgh, 8), cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
-    __m128i const abefBefore = abef, cdghBefore = cdgh;
-    __m128i words[4];
-    for (int i = 0; i < 4; ++i)
-        words[i] = _mm_shuffle_epi8(
-            _mm_loadu_si128(reinterpret_cast<__m128i const*>(block + i * 16)), byteSwap
-        );
-    for (int step = 0; step < 16; ++step) {
-        __m128i const current = words[step & 3];
-        __m128i const scheduled = _mm_add_epi32(
-            current, _mm_loadu_si128(reinterpret_cast<__m128i const*>(roundConstants + step * 4))
-        );
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, scheduled);
-        if (step >= 3 && step < 15) {
-            auto& next = words[(step + 1) & 3];
-            next = _mm_sha256msg2_epu32(
-                _mm_add_epi32(next, _mm_alignr_epi8(current, words[(step - 1) & 3], 4)), current
-            );
-        }
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(scheduled, 0x0E));
-        if (step >= 1 && step < 13)
-            words[(step - 1) & 3] = _mm_sha256msg1_epu32(words[(step - 1) & 3], current);
+    for (size_t b = 0; b < count; ++b, data += 64) {
+        __m128i const abefBefore = abef, cdghBefore = cdgh;
+        __m128i w0 =
+            _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<__m128i const*>(data)), byteSwap);
+        __m128i w1 =
+            _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<__m128i const*>(data + 16)), byteSwap);
+        __m128i w2 =
+            _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<__m128i const*>(data + 32)), byteSwap);
+        __m128i w3 =
+            _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<__m128i const*>(data + 48)), byteSwap);
+        shaNiStep<0>(abef, cdgh, w0, w1, w3);
+        shaNiStep<1>(abef, cdgh, w1, w2, w0);
+        shaNiStep<2>(abef, cdgh, w2, w3, w1);
+        shaNiStep<3>(abef, cdgh, w3, w0, w2);
+        shaNiStep<4>(abef, cdgh, w0, w1, w3);
+        shaNiStep<5>(abef, cdgh, w1, w2, w0);
+        shaNiStep<6>(abef, cdgh, w2, w3, w1);
+        shaNiStep<7>(abef, cdgh, w3, w0, w2);
+        shaNiStep<8>(abef, cdgh, w0, w1, w3);
+        shaNiStep<9>(abef, cdgh, w1, w2, w0);
+        shaNiStep<10>(abef, cdgh, w2, w3, w1);
+        shaNiStep<11>(abef, cdgh, w3, w0, w2);
+        shaNiStep<12>(abef, cdgh, w0, w1, w3);
+        shaNiStep<13>(abef, cdgh, w1, w2, w0);
+        shaNiStep<14>(abef, cdgh, w2, w3, w1);
+        shaNiStep<15>(abef, cdgh, w3, w0, w2);
+        abef = _mm_add_epi32(abef, abefBefore);
+        cdgh = _mm_add_epi32(cdgh, cdghBefore);
     }
-    abef = _mm_add_epi32(abef, abefBefore);
-    cdgh = _mm_add_epi32(cdgh, cdghBefore);
     __m128i const feba = _mm_shuffle_epi32(abef, 0x1B), dchg = _mm_shuffle_epi32(cdgh, 0xB1);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state), _mm_blend_epi16(feba, dchg, 0xF0));
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), _mm_alignr_epi8(dchg, feba, 8));
@@ -140,28 +162,51 @@ inline bool hasShaInstructions() {
     return supported;
 }
 
-// One block with the ARMv8 SHA-256 instructions: the state stays in order as ABCD and EFGH,
+template <int Step>
+LINK_KEY_SHA_TARGET inline void armShaStep(
+    uint32x4_t& abcd, uint32x4_t& efgh, uint32x4_t& w0, [[maybe_unused]] uint32x4_t const& w1,
+    [[maybe_unused]] uint32x4_t const& w2, [[maybe_unused]] uint32x4_t const& w3
+) {
+    uint32x4_t const scheduled = vaddq_u32(w0, vld1q_u32(roundConstants + Step * 4));
+    uint32x4_t const abcdBeforeStep = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, scheduled);
+    efgh = vsha256h2q_u32(efgh, abcdBeforeStep, scheduled);
+    if constexpr (Step < 12) w0 = vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3);
+}
+
+// Blocks with the ARMv8 SHA-256 instructions: the state stays in order as ABCD and EFGH,
 // each step runs four rounds, and the first twelve steps extend the message schedule by four words.
-LINK_KEY_SHA_TARGET inline void compressWithShaInstructions(uint32_t* state, uint8_t const* block) {
+LINK_KEY_SHA_TARGET inline void compressBlocksWithShaInstructions(
+    uint32_t* state, uint8_t const* data, size_t count
+) {
     uint32x4_t abcd = vld1q_u32(state), efgh = vld1q_u32(state + 4);
-    uint32x4_t const abcdBefore = abcd, efghBefore = efgh;
-    uint32x4_t words[4];
-    for (int i = 0; i < 4; ++i)
-        words[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + i * 16)));
-    for (int step = 0; step < 16; ++step) {
-        uint32x4_t const scheduled = vaddq_u32(words[step & 3], vld1q_u32(roundConstants + step * 4));
-        uint32x4_t const abcdBeforeStep = abcd;
-        abcd = vsha256hq_u32(abcd, efgh, scheduled);
-        efgh = vsha256h2q_u32(efgh, abcdBeforeStep, scheduled);
-        if (step < 12)
-            words[step & 3] = vsha256su1q_u32(
-                vsha256su0q_u32(words[step & 3], words[(step + 1) & 3]),
-                words[(step + 2) & 3],
-                words[(step + 3) & 3]
-            );
+    for (size_t b = 0; b < count; ++b, data += 64) {
+        uint32x4_t const abcdBefore = abcd, efghBefore = efgh;
+        uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data)));
+        uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));
+        uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));
+        uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));
+        armShaStep<0>(abcd, efgh, w0, w1, w2, w3);
+        armShaStep<1>(abcd, efgh, w1, w2, w3, w0);
+        armShaStep<2>(abcd, efgh, w2, w3, w0, w1);
+        armShaStep<3>(abcd, efgh, w3, w0, w1, w2);
+        armShaStep<4>(abcd, efgh, w0, w1, w2, w3);
+        armShaStep<5>(abcd, efgh, w1, w2, w3, w0);
+        armShaStep<6>(abcd, efgh, w2, w3, w0, w1);
+        armShaStep<7>(abcd, efgh, w3, w0, w1, w2);
+        armShaStep<8>(abcd, efgh, w0, w1, w2, w3);
+        armShaStep<9>(abcd, efgh, w1, w2, w3, w0);
+        armShaStep<10>(abcd, efgh, w2, w3, w0, w1);
+        armShaStep<11>(abcd, efgh, w3, w0, w1, w2);
+        armShaStep<12>(abcd, efgh, w0, w1, w2, w3);
+        armShaStep<13>(abcd, efgh, w1, w2, w3, w0);
+        armShaStep<14>(abcd, efgh, w2, w3, w0, w1);
+        armShaStep<15>(abcd, efgh, w3, w0, w1, w2);
+        abcd = vaddq_u32(abcd, abcdBefore);
+        efgh = vaddq_u32(efgh, efghBefore);
     }
-    vst1q_u32(state, vaddq_u32(abcd, abcdBefore));
-    vst1q_u32(state + 4, vaddq_u32(efgh, efghBefore));
+    vst1q_u32(state, abcd);
+    vst1q_u32(state + 4, efgh);
 }
 #else
 inline bool hasShaInstructions() {
@@ -188,30 +233,52 @@ class Sha256 {
         return x >> n | x << (32 - n);
     }
 
-    void compress() {
+    void compressBlocks(uint8_t const* data, size_t count) {
 #ifdef LINK_KEY_SHA_INSTRUCTIONS
         if (!portableOnly && hasShaInstructions())
-            return compressWithShaInstructions(state.data(), block);
+            return compressBlocksWithShaInstructions(state.data(), data, count);
 #endif
         auto const& k = roundConstants;
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i)
-            w[i] = uint32_t(block[i * 4]) << 24 | uint32_t(block[i * 4 + 1]) << 16 |
-                uint32_t(block[i * 4 + 2]) << 8 | block[i * 4 + 3];
-        for (int i = 16; i < 64; ++i)
-            w[i] = w[i - 16] + (rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ w[i - 15] >> 3) +
-                w[i - 7] + (rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ w[i - 2] >> 10);
-        auto [a, b, c, d, e, f, g, h] = state;
-        for (int i = 0; i < 64; ++i) {
-            uint32_t t1 = h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) +
-                ((e & f) ^ (~e & g)) + k[i] + w[i];
-            uint32_t t2 =
-                (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-            h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+        auto round = [](uint32_t a,
+                        uint32_t b,
+                        uint32_t c,
+                        uint32_t& d,
+                        uint32_t e,
+                        uint32_t f,
+                        uint32_t g,
+                        uint32_t& h,
+                        uint32_t kw) {
+            uint32_t const t1 =
+                h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) + (g ^ (e & (f ^ g))) + kw;
+            uint32_t const t2 =
+                (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) | (c & (a | b)));
+            d += t1;
+            h = t1 + t2;
+        };
+        auto [s0, s1, s2, s3, s4, s5, s6, s7] = state;
+        for (size_t blk = 0; blk < count; ++blk, data += 64) {
+            uint32_t w[64];
+            for (int i = 0; i < 16; ++i)
+                w[i] = uint32_t(data[i * 4]) << 24 | uint32_t(data[i * 4 + 1]) << 16 |
+                    uint32_t(data[i * 4 + 2]) << 8 | data[i * 4 + 3];
+            for (int i = 16; i < 64; ++i)
+                w[i] = w[i - 16] + (rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ w[i - 15] >> 3) +
+                    w[i - 7] + (rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ w[i - 2] >> 10);
+            uint32_t a = s0, b = s1, c = s2, d = s3, e = s4, f = s5, g = s6, h = s7;
+            for (int i = 0; i < 64; i += 8) {
+                round(a, b, c, d, e, f, g, h, k[i + 0] + w[i + 0]);
+                round(h, a, b, c, d, e, f, g, k[i + 1] + w[i + 1]);
+                round(g, h, a, b, c, d, e, f, k[i + 2] + w[i + 2]);
+                round(f, g, h, a, b, c, d, e, k[i + 3] + w[i + 3]);
+                round(e, f, g, h, a, b, c, d, k[i + 4] + w[i + 4]);
+                round(d, e, f, g, h, a, b, c, k[i + 5] + w[i + 5]);
+                round(c, d, e, f, g, h, a, b, k[i + 6] + w[i + 6]);
+                round(b, c, d, e, f, g, h, a, k[i + 7] + w[i + 7]);
+            }
+            s0 += a, s1 += b, s2 += c, s3 += d;
+            s4 += e, s5 += f, s6 += g, s7 += h;
         }
-        uint32_t next[8] = {a, b, c, d, e, f, g, h};
-        for (int i = 0; i < 8; ++i)
-            state[i] += next[i];
+        state = {s0, s1, s2, s3, s4, s5, s6, s7};
     }
 
 public:
@@ -220,31 +287,49 @@ public:
     bool portableOnly = false;
 
     void update(void const* data, size_t size) {
+        if (size == 0) return;
         auto bytes = static_cast<uint8_t const*>(data);
         total += size;
-        while (size) {
-            size_t n = (std::min)(size, sizeof(block) - used); // windows.h may define min
+        if (used != 0) {
+            size_t const n = (std::min)(size, sizeof(block) - used); // windows.h may define min
             std::memcpy(block + used, bytes, n);
-            used += n, bytes += n, size -= n;
+            used += n;
+            bytes += n;
+            size -= n;
             if (used == sizeof(block)) {
-                compress();
+                compressBlocks(block, 1);
                 used = 0;
             }
+        }
+        if (size >= sizeof(block)) {
+            size_t const blocks = size / sizeof(block);
+            compressBlocks(bytes, blocks);
+            size_t const consumed = blocks * sizeof(block);
+            bytes += consumed;
+            size -= consumed;
+        }
+        if (size != 0) {
+            std::memcpy(block, bytes, size);
+            used = size;
         }
     }
 
     Digest finish() {
-        uint64_t bits = total * 8;
+        uint64_t const bits = total * 8;
         block[used++] = 0x80;
         if (used > 56) {
-            std::fill(block + used, block + 64, uint8_t(0));
-            compress();
-            used = 0;
+            uint8_t tail[128]{};
+            std::memcpy(tail, block, used);
+            for (int i = 0; i < 8; ++i)
+                tail[120 + i] = uint8_t(bits >> (56 - 8 * i));
+            compressBlocks(tail, 2);
         }
-        std::fill(block + used, block + 56, uint8_t(0));
-        for (int i = 0; i < 8; ++i)
-            block[56 + i] = uint8_t(bits >> (56 - 8 * i));
-        compress();
+        else {
+            std::fill(block + used, block + 56, uint8_t(0));
+            for (int i = 0; i < 8; ++i)
+                block[56 + i] = uint8_t(bits >> (56 - 8 * i));
+            compressBlocks(block, 1);
+        }
         Digest digest;
         for (int i = 0; i < 32; ++i)
             digest[i] = uint8_t(state[i / 4] >> (24 - 8 * (i % 4)));
@@ -253,11 +338,13 @@ public:
 };
 
 // HMAC-SHA256 as RFC 2104 defines it.
-class HmacSha256 {
-    Sha256 inner, outer;
+struct PreparedHmac {
+    Sha256 innerInit;
+    Sha256 outerInit;
 
-public:
-    HmacSha256(void const* key, size_t size) {
+    PreparedHmac() = default;
+
+    PreparedHmac(void const* key, size_t size) {
         uint8_t padded[64]{};
         if (size > sizeof(padded)) {
             Sha256 hashed;
@@ -265,15 +352,25 @@ public:
             auto digest = hashed.finish();
             std::memcpy(padded, digest.data(), digest.size());
         }
-        else std::memcpy(padded, key, size);
+        else if (size != 0) std::memcpy(padded, key, size);
         uint8_t pad[64];
         for (int i = 0; i < 64; ++i)
-            pad[i] = padded[i] ^ 0x36;
-        inner.update(pad, sizeof(pad));
+            pad[i] = uint8_t(padded[i] ^ 0x36);
+        innerInit.update(pad, sizeof(pad));
         for (int i = 0; i < 64; ++i)
-            pad[i] = padded[i] ^ 0x5c;
-        outer.update(pad, sizeof(pad));
+            pad[i] = uint8_t(padded[i] ^ 0x5c);
+        outerInit.update(pad, sizeof(pad));
     }
+};
+
+class HmacSha256 {
+    Sha256 inner, outer;
+
+public:
+    explicit HmacSha256(PreparedHmac const& prepared) :
+        inner(prepared.innerInit), outer(prepared.outerInit) {}
+
+    HmacSha256(void const* key, size_t size) : HmacSha256(PreparedHmac(key, size)) {}
 
     void update(void const* data, size_t size) {
         inner.update(data, size);
@@ -285,6 +382,22 @@ public:
         return outer.finish();
     }
 };
+
+inline PreparedHmac const& cachedPreparedHmac(std::array<uint8_t, 32> const& key) {
+    struct Cache {
+        bool valid = false;
+        std::array<uint8_t, 32> key{};
+        PreparedHmac prepared;
+    };
+
+    thread_local Cache cache;
+    if (!cache.valid || cache.key != key) {
+        cache.key = key;
+        cache.prepared = PreparedHmac(key.data(), key.size());
+        cache.valid = true;
+    }
+    return cache.prepared;
+}
 } // namespace link_key
 
 using LinkKey = std::array<uint8_t, 32>;
@@ -307,7 +420,7 @@ template <class Packet>
 void linkTag(LinkKey const& key, Packet const& packet, size_t size, uint8_t (&tag)[16]) {
     constexpr size_t at = offsetof(Packet, tag), after = at + sizeof(Packet::tag);
     auto bytes = reinterpret_cast<uint8_t const*>(&packet);
-    link_key::HmacSha256 mac(key.data(), key.size());
+    link_key::HmacSha256 mac(link_key::cachedPreparedHmac(key));
     mac.update(bytes, at);
     if (size > after) mac.update(bytes + after, size - after);
     auto digest = mac.finish();

@@ -187,40 +187,24 @@ static std::optional<SongLinkPacket> parseSongPacket(unsigned char const* data, 
     return p;
 }
 
-struct EffectsInput {
-    EffectsPacket packet;
-    uint64_t session = 0;
-    EffectsPacketV3 wire; // as received, for checking its tag
-    size_t size = 0;
-};
+template <class T>
+static T readWireField(unsigned char const* data, size_t offset) {
+    T value;
+    std::memcpy(&value, data + offset, sizeof(value));
+    return value;
+}
 
-// Checks a GDSFX3 effects packet, but not its tag, and converts it to the type the receiver stores.
-static bool parseEffectsPacket(unsigned char const* data, size_t size, EffectsInput& input) {
-    constexpr size_t header = offsetof(EffectsPacketV3, samples);
-    if (size < header || size > sizeof(EffectsPacketV3) || memcmp(data, "GDSFX3\0", 8) != 0)
-        return false;
-    auto& p = input.wire;
-    memcpy(&p, data, size);
-    input.size = size;
-    if (p.version != 3 || p.frames > 512 || size != header + p.frames * 2 * sizeof(float))
-        return false;
-    auto& effect = input.packet;
-    effect.sequence = p.sequence;
-    effect.sampleRate = p.sampleRate;
-    effect.frames = p.frames;
-    effect.timestamp = p.timestamp;
-    effect.stream = p.stream;
-    input.session = p.sessionID;
-    std::copy_n(p.samples, p.frames * 2, effect.samples);
-    if (effect.frames < 1 || effect.sampleRate < 8000 || effect.sampleRate > 192000 ||
-        effect.stream > 1)
-        return false;
-#ifndef OBS_JUKEBOX_QA
-    if (effect.stream != 0) return false;
-#endif
-    for (unsigned i = 0; i < effect.frames * 2; ++i)
-        if (!std::isfinite(effect.samples[i])) return false;
-    return true;
+static bool signedEffectsWire(LinkKey const& key, unsigned char const* data, size_t size) {
+    constexpr size_t at = offsetof(EffectsPacketV3, tag);
+    constexpr size_t after = at + sizeof(EffectsPacketV3::tag);
+    link_key::HmacSha256 mac(link_key::cachedPreparedHmac(key));
+    mac.update(data, at);
+    if (size > after) mac.update(data + after, size - after);
+    auto const digest = mac.finish();
+    uint8_t difference = 0;
+    for (size_t i = 0; i < sizeof(EffectsPacketV3::tag); ++i)
+        difference |= digest[i] ^ data[at + i];
+    return difference == 0;
 }
 
 // Song versions below 7 lack authenticated ordered stages. GDSFX1 and GDSFX2 are unsigned.
@@ -274,15 +258,328 @@ class Receiver {
     std::mutex mutex;
     LinkState state;
 
-    struct PlaybackPacket {
-        SongLinkPacket packet;
-        uint64_t senderTimestamp;
+    static constexpr size_t voicePacketLimit = 256;
+    static constexpr size_t effectsPacketLimit = 128;
+
+    struct PlaybackRing {
+        static constexpr size_t capacity = voicePacketLimit;
+        static constexpr size_t mask = capacity - 1;
+
+        struct Storage {
+            std::array<SongLinkPacket, capacity> packets;
+            std::array<uint64_t, capacity> timestamps;
+            std::array<uint64_t, capacity> senderTimestamps;
+            std::array<uint8_t, capacity> effectsStageCounts;
+        };
+
+        std::unique_ptr<Storage> storage;
+        size_t head = 0;
+        size_t count = 0;
+        uint64_t maxSenderTimestamp = 0;
+        size_t stagedCount = 0;
+
+        bool empty() const {
+            return count == 0;
+        }
+
+        size_t size() const {
+            return count;
+        }
+
+        void clear() {
+            head = 0;
+            count = 0;
+            maxSenderTimestamp = 0;
+            stagedCount = 0;
+        }
+
+        bool allocated() const {
+            return storage != nullptr;
+        }
+
+        void adopt(std::unique_ptr<Storage> buf) {
+            if (!storage && buf) storage = std::move(buf);
+        }
+
+        SongLinkPacket const& packetAt(size_t i) const {
+            return storage->packets[(head + i) & mask];
+        }
+
+        uint64_t timestampAt(size_t i) const {
+            return storage->timestamps[(head + i) & mask];
+        }
+
+        bool findSenderTimestamp(uint64_t senderTs, uint64_t& translatedTs) const {
+            if (!count || senderTs > maxSenderTimestamp) return false;
+            auto const& senders = storage->senderTimestamps;
+            for (size_t i = count; i > 0; --i) {
+                size_t const slot = (head + i - 1) & mask;
+                if (senders[slot] == senderTs) {
+                    translatedTs = storage->timestamps[slot];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        size_t upperBound(uint64_t t) const {
+            size_t lo = 0, hi = count;
+            while (lo < hi) {
+                size_t const mid = lo + (hi - lo) / 2;
+                if (storage->timestamps[(head + mid) & mask] <= t) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
+        }
+
+        uint64_t stagedUntilNs() const {
+            if (!stagedCount) return 0;
+            auto const& stages = storage->effectsStageCounts;
+            for (size_t i = count; i > 0; --i) {
+                size_t const slot = (head + i - 1) & mask;
+                if (stages[slot])
+                    return i == count ? UINT64_MAX : storage->timestamps[(head + i) & mask];
+            }
+            return 0;
+        }
+
+        void writeSlot(size_t slot, SongLinkPacket const& p, uint64_t senderTs) {
+            storage->packets[slot] = p;
+            storage->timestamps[slot] = p.timestamp;
+            storage->senderTimestamps[slot] = senderTs;
+            storage->effectsStageCounts[slot] = p.effectsStageCount;
+        }
+
+        void copySlot(size_t dst, size_t src) {
+            storage->packets[dst] = storage->packets[src];
+            storage->timestamps[dst] = storage->timestamps[src];
+            storage->senderTimestamps[dst] = storage->senderTimestamps[src];
+            storage->effectsStageCounts[dst] = storage->effectsStageCounts[src];
+        }
+
+        void insert(SongLinkPacket const& p, uint64_t senderTs) {
+            if (!storage) storage = std::make_unique<Storage>();
+            if (senderTs > maxSenderTimestamp) maxSenderTimestamp = senderTs;
+            uint64_t const ts = p.timestamp;
+            bool const isStaged = p.effectsStageCount != 0;
+            if (!count) {
+                head = 0;
+                count = 1;
+                writeSlot(0, p, senderTs);
+                stagedCount = isStaged ? 1 : 0;
+                return;
+            }
+            size_t const tail = (head + count - 1) & mask;
+            uint64_t const lastTs = storage->timestamps[tail];
+            if (ts > lastTs) {
+                if (count == capacity) {
+                    if (storage->effectsStageCounts[head]) --stagedCount;
+                    writeSlot(head, p, senderTs);
+                    head = (head + 1) & mask;
+                }
+                else {
+                    writeSlot((head + count) & mask, p, senderTs);
+                    ++count;
+                }
+                if (isStaged) ++stagedCount;
+                return;
+            }
+            if (ts == lastTs) {
+                if (storage->effectsStageCounts[tail]) --stagedCount;
+                writeSlot(tail, p, senderTs);
+                if (isStaged) ++stagedCount;
+                return;
+            }
+            size_t lo = 0, hi = count - 1;
+            while (lo < hi) {
+                size_t const mid = lo + (hi - lo) / 2;
+                if (storage->timestamps[(head + mid) & mask] < ts) lo = mid + 1;
+                else hi = mid;
+            }
+            size_t const pos = lo;
+            size_t const posSlot = (head + pos) & mask;
+            if (storage->timestamps[posSlot] == ts) {
+                if (storage->effectsStageCounts[posSlot]) --stagedCount;
+                writeSlot(posSlot, p, senderTs);
+                if (isStaged) ++stagedCount;
+                return;
+            }
+            if (count == capacity) {
+                if (pos == 0) return;
+                if (storage->effectsStageCounts[head]) --stagedCount;
+                if (pos <= capacity / 2) {
+                    for (size_t k = 0; k + 1 < pos; ++k)
+                        copySlot((head + k) & mask, (head + k + 1) & mask);
+                    writeSlot((head + pos - 1) & mask, p, senderTs);
+                }
+                else {
+                    for (size_t k = capacity; k > pos; --k)
+                        copySlot((head + k) & mask, (head + k - 1) & mask);
+                    writeSlot(posSlot, p, senderTs);
+                    head = (head + 1) & mask;
+                }
+                if (isStaged) ++stagedCount;
+                return;
+            }
+            if (pos < count - pos) {
+                head = (head - 1) & mask;
+                for (size_t k = 0; k < pos; ++k)
+                    copySlot((head + k) & mask, (head + k + 1) & mask);
+                writeSlot((head + pos) & mask, p, senderTs);
+            }
+            else {
+                for (size_t k = count; k > pos; --k)
+                    copySlot((head + k) & mask, (head + k - 1) & mask);
+                writeSlot(posSlot, p, senderTs);
+            }
+            ++count;
+            if (isStaged) ++stagedCount;
+        }
     };
 
-    static constexpr size_t voicePacketLimit = 256;
-    std::array<std::deque<PlaybackPacket>, SONG_LINK_MAX_CHANNELS + 1> playback;
-    static constexpr size_t effectsPacketLimit = 128;
-    std::deque<EffectsPacket> effects, pendingEffects;
+    struct EffectsRing {
+        static constexpr size_t capacity = effectsPacketLimit;
+        static constexpr size_t mask = capacity - 1;
+
+        struct Storage {
+            std::array<EffectsPacket, capacity> packets;
+            std::array<uint64_t, capacity> timestamps;
+        };
+
+        std::unique_ptr<Storage> storage = std::make_unique<Storage>();
+        size_t head = 0;
+        size_t count = 0;
+
+        bool empty() const {
+            return count == 0;
+        }
+
+        size_t size() const {
+            return count;
+        }
+
+        void clear() {
+            head = 0;
+            count = 0;
+        }
+
+        EffectsPacket const& packetAt(size_t i) const {
+            return storage->packets[(head + i) & mask];
+        }
+
+        size_t lowerBound(uint64_t t) const {
+            size_t lo = 0, hi = count;
+            while (lo < hi) {
+                size_t const mid = lo + (hi - lo) / 2;
+                if (storage->timestamps[(head + mid) & mask] < t) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
+        }
+
+        size_t upperBound(uint64_t t) const {
+            size_t lo = 0, hi = count;
+            while (lo < hi) {
+                size_t const mid = lo + (hi - lo) / 2;
+                if (storage->timestamps[(head + mid) & mask] <= t) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
+        }
+
+        void writeSlot(
+            size_t slot, uint32_t sequence, uint32_t sampleRate, uint32_t frames,
+            uint64_t timestamp, uint32_t stream, unsigned char const* sampleBytes
+        ) {
+            auto& dst = storage->packets[slot];
+            dst.sequence = sequence;
+            dst.sampleRate = sampleRate;
+            dst.frames = frames;
+            dst.timestamp = timestamp;
+            dst.stream = stream;
+            std::memcpy(dst.samples, sampleBytes, frames * 2 * sizeof(float));
+            storage->timestamps[slot] = timestamp;
+        }
+
+        void copySlot(size_t dst, size_t src) {
+            storage->packets[dst] = storage->packets[src];
+            storage->timestamps[dst] = storage->timestamps[src];
+        }
+
+        void insertFromWire(
+            uint32_t sequence, uint32_t sampleRate, uint32_t frames, uint64_t timestamp,
+            uint32_t stream, unsigned char const* sampleBytes
+        ) {
+            if (!count) {
+                head = 0;
+                count = 1;
+                writeSlot(0, sequence, sampleRate, frames, timestamp, stream, sampleBytes);
+                return;
+            }
+            size_t const tail = (head + count - 1) & mask;
+            uint64_t const lastTs = storage->timestamps[tail];
+            if (timestamp > lastTs) {
+                if (count == capacity) {
+                    writeSlot(head, sequence, sampleRate, frames, timestamp, stream, sampleBytes);
+                    head = (head + 1) & mask;
+                }
+                else {
+                    writeSlot(
+                        (head + count) & mask, sequence, sampleRate, frames, timestamp, stream, sampleBytes
+                    );
+                    ++count;
+                }
+                return;
+            }
+            if (timestamp == lastTs) return;
+            size_t pos = count - 1;
+            while (pos > 0 && storage->timestamps[(head + pos - 1) & mask] >= timestamp)
+                --pos;
+            if (storage->timestamps[(head + pos) & mask] == timestamp) return;
+            if (count == capacity) {
+                if (pos == 0) return;
+                if (pos <= capacity / 2) {
+                    for (size_t k = 0; k + 1 < pos; ++k)
+                        copySlot((head + k) & mask, (head + k + 1) & mask);
+                    writeSlot(
+                        (head + pos - 1) & mask, sequence, sampleRate, frames, timestamp, stream, sampleBytes
+                    );
+                }
+                else {
+                    for (size_t k = capacity; k > pos; --k)
+                        copySlot((head + k) & mask, (head + k - 1) & mask);
+                    writeSlot(
+                        (head + pos) & mask, sequence, sampleRate, frames, timestamp, stream, sampleBytes
+                    );
+                    head = (head + 1) & mask;
+                }
+                return;
+            }
+            if (pos < count - pos) {
+                head = (head - 1) & mask;
+                for (size_t k = 0; k < pos; ++k)
+                    copySlot((head + k) & mask, (head + k + 1) & mask);
+                writeSlot(
+                    (head + pos) & mask, sequence, sampleRate, frames, timestamp, stream, sampleBytes
+                );
+            }
+            else {
+                for (size_t k = count; k > pos; --k)
+                    copySlot((head + k) & mask, (head + k - 1) & mask);
+                writeSlot(
+                    (head + pos) & mask, sequence, sampleRate, frames, timestamp, stream, sampleBytes
+                );
+            }
+            ++count;
+        }
+    };
+
+    std::array<PlaybackRing, SONG_LINK_MAX_CHANNELS + 1> playback;
+    EffectsRing effects;
+    std::deque<EffectsPacket> pendingEffects;
+    std::atomic<bool> globalNonEmpty{false};
+    std::atomic<uint64_t> globalStagedUntilNs{0};
+    std::atomic<bool> hasEffectsPackets{false};
     LinkClock clock;
     uint64_t session = 0, lastProbe = 0, lastSongReceived = 0, lastOldModPacket = 0,
              lastNewModPacket = 0, lastUnverifiedPacket = 0, lastLoggedOld = 0, lastLoggedNew = 0,
@@ -307,7 +604,6 @@ class Receiver {
     LinkKey sessionKey{};
     std::vector<LinkKey> keyFileKeys;
     uint64_t keysRead = 0;
-    EffectsInput effectsInput;
 #if defined(__linux__)
     LinuxPaths paths;
 #endif
@@ -337,15 +633,15 @@ class Receiver {
     }
 
     void queueEffects(EffectsPacket const& effect) {
-        auto next = std::lower_bound(
-            effects.begin(), effects.end(), effect.timestamp, [](auto const& a, uint64_t t) {
-                return a.timestamp < t;
-            }
+        effects.insertFromWire(
+            effect.sequence,
+            effect.sampleRate,
+            effect.frames,
+            effect.timestamp,
+            effect.stream,
+            reinterpret_cast<unsigned char const*>(effect.samples)
         );
-        if (next == effects.end() || next->timestamp != effect.timestamp)
-            effects.insert(next, effect);
-        while (effects.size() > effectsPacketLimit)
-            effects.pop_front();
+        hasEffectsPackets.store(!effects.empty(), std::memory_order_release);
     }
 
     void clearTimeline() {
@@ -353,6 +649,9 @@ class Receiver {
             voice.clear();
         effects.clear();
         state.connected = false;
+        globalNonEmpty.store(false, std::memory_order_release);
+        globalStagedUntilNs.store(0, std::memory_order_release);
+        hasEffectsPackets.store(false, std::memory_order_release);
     }
 
     void resetSession(uint64_t id) {
@@ -379,27 +678,22 @@ class Receiver {
     }
 
     void accept(SongLinkPacket p, uint64_t now) {
-        auto senderTimestamp = p.timestamp;
+        auto const senderTimestamp = p.timestamp;
         auto& voice = playback[p.channelID + 1];
-        auto existing = std::find_if(voice.begin(), voice.end(), [&](auto const& previous) {
-            return previous.senderTimestamp == senderTimestamp;
-        });
         // Keep a sampled state's timeline position stable even if its pause/stop update arrives
         // after a clock correction. Translated timestamps alone cannot identify the same sample.
-        if (existing != voice.end()) p.timestamp = existing->packet.timestamp;
+        uint64_t existingTimestamp = 0;
+        if (voice.findSenderTimestamp(senderTimestamp, existingTimestamp))
+            p.timestamp = existingTimestamp;
         else if (!clock.translate(p.timestamp)) return;
         if (p.timestamp > now + 100000000 || p.timestamp + 1000000000 < now) return;
-        auto next =
-            std::lower_bound(voice.begin(), voice.end(), p.timestamp, [](auto const& a, uint64_t t) {
-                return a.packet.timestamp < t;
-            });
         // FMOD's sampled position time can repeat within a mixer block. A later packet at
         // that time may pause/stop the voice or change its gain; it is not necessarily a duplicate.
-        if (next != voice.end() && next->packet.timestamp == p.timestamp)
-            *next = {p, senderTimestamp};
-        else voice.insert(next, {p, senderTimestamp});
-        while (voice.size() > voicePacketLimit)
-            voice.pop_front();
+        voice.insert(p, senderTimestamp);
+        if (p.channelID == -1) {
+            globalNonEmpty.store(!voice.empty(), std::memory_order_release);
+            globalStagedUntilNs.store(voice.stagedUntilNs(), std::memory_order_release);
+        }
         if (!state.connected || p.timestamp >= state.packet.timestamp)
             state = {p, Clock::now(), true};
     }
@@ -459,8 +753,7 @@ class Receiver {
             lastNewModPacket = now;
         }
         else if (!memcmp(data, "GDSFX", 5)) {
-            if (parseEffectsPacket(data, size, effectsInput))
-                handleEffects(effectsInput, from, now);
+            handleEffects(data, size, from, now);
         }
         else if (auto song = parseSongPacket(data, size)) {
             if (auto key = signingKey(*song, now)) {
@@ -488,7 +781,18 @@ class Receiver {
             return;
         probes.erase(found);
         bool changed = false;
+        std::vector<std::pair<int, std::unique_ptr<PlaybackRing::Storage>>> preallocs;
+        for (auto const& waiting : pending) {
+            int const idx = waiting.channelID + 1;
+            if (!playback[idx].allocated() &&
+                std::none_of(preallocs.begin(), preallocs.end(), [&](auto const& entry) {
+                    return entry.first == idx;
+                }))
+                preallocs.emplace_back(idx, std::make_unique<PlaybackRing::Storage>());
+        }
         std::lock_guard lock(mutex);
+        for (auto& [idx, buf] : preallocs)
+            playback[idx].adopt(std::move(buf));
         if (!clock.observe(p, now, changed)) return;
         if (changed) clearTimeline();
         for (auto& waiting : pending)
@@ -500,38 +804,75 @@ class Receiver {
         pendingEffects.clear();
     }
 
-    void handleEffects(EffectsInput& input, sockaddr_in const& from, uint64_t now) {
+    void handleEffects(unsigned char const* data, size_t size, sockaddr_in const& from, uint64_t now) {
+        constexpr size_t header = offsetof(EffectsPacketV3, samples);
+        if (size < header || size > sizeof(EffectsPacketV3) || memcmp(data, "GDSFX3\0", 8) != 0)
+            return;
+        auto const version = readWireField<uint32_t>(data, offsetof(EffectsPacketV3, version));
+        auto const frames = readWireField<uint32_t>(data, offsetof(EffectsPacketV3, frames));
+        if (version != 3 || frames < 1 || frames > 512 || size != header + frames * 2 * sizeof(float))
+            return;
+        auto const sampleRate = readWireField<uint32_t>(data, offsetof(EffectsPacketV3, sampleRate));
+        auto const stream = readWireField<uint32_t>(data, offsetof(EffectsPacketV3, stream));
+        if (sampleRate < 8000 || sampleRate > 192000 || stream > 1) return;
+#ifndef OBS_JUKEBOX_QA
+        if (stream != 0) return;
+#endif
         // Checked before taking the lock that OBS's audio thread also takes: a packet for another
         // session costs no HMAC over its 4 KB.
-        if (!session || input.session != session || !signedWith(sessionKey, input.wire, input.size))
+        auto const packetSession =
+            readWireField<uint64_t>(data, offsetof(EffectsPacketV3, sessionID));
+        if (!session || packetSession != session || !signedEffectsWire(sessionKey, data, size))
             return;
-        auto& effect = input.packet;
+        unsigned char const* sampleBytes = data + header;
+        for (unsigned i = 0; i < frames * 2; ++i) {
+            float sample;
+            std::memcpy(&sample, sampleBytes + i * sizeof(float), sizeof(float));
+            if (!std::isfinite(sample)) return;
+        }
+        auto const sequence = readWireField<uint32_t>(data, offsetof(EffectsPacketV3, sequence));
+        auto timestamp = readWireField<uint64_t>(data, offsetof(EffectsPacketV3, timestamp));
         std::lock_guard lock(mutex);
-        if (!pinEffectsPort(effect.stream, from.sin_port, now)) return;
+        if (!pinEffectsPort(stream, from.sin_port, now)) return;
         if (!clock.valid()) {
-            if (effect.stream == 0) {
-                pendingEffects.push_back(effect);
+            if (stream == 0) {
+                auto& dst = pendingEffects.emplace_back();
+                dst.sequence = sequence;
+                dst.sampleRate = sampleRate;
+                dst.frames = frames;
+                dst.timestamp = timestamp;
+                dst.stream = stream;
+                std::memcpy(dst.samples, sampleBytes, frames * 2 * sizeof(float));
                 while (pendingEffects.size() > effectsPacketLimit)
                     pendingEffects.pop_front();
             }
             return;
         }
-        if (!clock.translate(effect.timestamp) || !effectsCurrent(effect.timestamp, now)) return;
-        if (effect.stream == 1) {
+        if (!clock.translate(timestamp) || !effectsCurrent(timestamp, now)) return;
+        if (stream == 1) {
             if (reference) {
-                std::fill(
-                    std::begin(effect.samples) + effect.frames * 2, std::end(effect.samples), 0.f
-                );
-                std::fwrite(&effect, sizeof(effect), 1, reference);
+                EffectsPacket ref{};
+                ref.sequence = sequence;
+                ref.sampleRate = sampleRate;
+                ref.frames = frames;
+                ref.timestamp = timestamp;
+                ref.stream = stream;
+                std::memcpy(ref.samples, sampleBytes, frames * 2 * sizeof(float));
+                std::fwrite(&ref, sizeof(ref), 1, reference);
                 std::fflush(reference);
             }
             return;
         }
-        queueEffects(effect);
+        effects.insertFromWire(sequence, sampleRate, frames, timestamp, stream, sampleBytes);
+        hasEffectsPackets.store(!effects.empty(), std::memory_order_release);
     }
 
     void handleSong(SongLinkPacket const& p, LinkKey const& key, sockaddr_in const& from, uint64_t now) {
+        std::unique_ptr<PlaybackRing::Storage> prealloc;
+        if (!playback[p.channelID + 1].allocated())
+            prealloc = std::make_unique<PlaybackRing::Storage>();
         std::lock_guard lock(mutex);
+        if (prealloc) playback[p.channelID + 1].adopt(std::move(prealloc));
         if (session != p.sessionID || from.sin_port != peer.sin_port || key != sessionKey) {
             if (lastSongReceived && now - lastSongReceived <= sessionTimeoutNs) return;
             blog(
@@ -591,8 +932,8 @@ public:
             reference = std::fopen(path, "wb");
 #endif
         worker = std::thread([this, timed] {
+            std::array<unsigned char, sizeof(EffectsPacketV3) + 1> buffer;
             while (!stop) {
-                std::array<unsigned char, sizeof(EffectsPacketV3) + 1> buffer{};
                 sockaddr_in from{};
 #ifdef _WIN32
                 int length = sizeof(from);
@@ -675,17 +1016,10 @@ public:
             if (!playback[i].empty()) ids.push_back(i - 1);
     }
 
-    bool globalPacketFrom(uint64_t start, bool staged) {
-        std::lock_guard lock(mutex);
-        auto const& global = playback[0];
-        auto next =
-            std::upper_bound(global.begin(), global.end(), start, [](uint64_t t, auto const& p) {
-                return t < p.packet.timestamp;
-            });
-        if (next != global.begin()) --next;
-        return std::any_of(next, global.end(), [&](auto const& p) {
-            return !staged || p.packet.effectsStageCount != 0;
-        });
+    bool globalPacketFrom(uint64_t start, bool staged) const {
+        if (!staged) return globalNonEmpty.load(std::memory_order_acquire);
+        auto const until = globalStagedUntilNs.load(std::memory_order_acquire);
+        return until == UINT64_MAX || start < until;
     }
 
     std::vector<SongLinkPacket> playbackWindow(uint64_t start, uint64_t end, int channel = 0) {
@@ -699,48 +1033,103 @@ public:
         window.clear();
         window.emplace_back().channelID = channel;
         if (channel < -1 || channel >= SONG_LINK_MAX_CHANNELS) return;
-        auto& voice = playback[channel + 1];
-        auto next =
-            std::upper_bound(voice.begin(), voice.end(), start, [](uint64_t t, auto const& p) {
-                return t < p.packet.timestamp;
-            });
-        if (next != voice.begin()) window.front() = std::prev(next)->packet;
-        for (; next != voice.end() && next->packet.timestamp < end; ++next)
-            window.push_back(next->packet);
+        auto const& voice = playback[channel + 1];
+        if (voice.empty()) return;
+        size_t next = voice.upperBound(start);
+        if (next > 0) window.front() = voice.packetAt(next - 1);
+        for (; next < voice.size() && voice.timestampAt(next) < end; ++next)
+            window.push_back(voice.packetAt(next));
     }
 
     // A packet runs until the next packet in sequence, its last sample blending into that packet's
     // first, so seams sound like any other pair of samples and sub-sample gaps from the tap vanish.
     void mixEffects(float* output, size_t frames, uint64_t start, float gain) {
+        if (gain == 0.f || !frames || !hasEffectsPackets.load(std::memory_order_acquire)) return;
         std::lock_guard lock(mutex);
-        for (auto packet = effects.begin(); packet != effects.end(); ++packet) {
-            auto const& p = *packet;
-            auto after = std::next(packet);
-            double duration = double(p.frames) / p.sampleRate;
+        if (effects.empty()) return;
+        constexpr uint64_t maxPacketSpanNs = 65000000ULL;
+        uint64_t const minStart = start > maxPacketSpanNs ? start - maxPacketSpanNs : 0;
+        uint64_t const blockEndNs = start + uint64_t(frames) * 1000000000ULL / blockRate + 2;
+        size_t const beginIdx = effects.lowerBound(minStart);
+        size_t const endIdx = effects.upperBound(blockEndNs);
+        for (size_t idx = beginIdx; idx < endIdx; ++idx) {
+            auto const& p = effects.packetAt(idx);
+            double const duration = double(p.frames) / p.sampleRate;
+            EffectsPacket const* next = nullptr;
             // Only join adjacent audio: sequence numbers cannot tell a mixer stall from
             // uninterrupted capture. Two source samples cover tap, clock slew and rounding.
-            EffectsPacket const* next = after != effects.end() && after->sampleRate == p.sampleRate &&
-                    after->sequence == p.sequence + 1 && after->timestamp > p.timestamp &&
-                    std::abs((double(after->timestamp) - double(p.timestamp)) / 1e9 - duration) <=
-                        2.0 / p.sampleRate ?
-                &*after :
-                nullptr;
-            double delta = (double(start) - double(p.timestamp)) / 1e9;
-            double lastTime = double(p.frames - 1) / p.sampleRate;
-            double length = next ? (double(next->timestamp) - double(p.timestamp)) / 1e9 : duration;
+            if (idx + 1 < effects.size()) {
+                auto const& after = effects.packetAt(idx + 1);
+                if (after.sampleRate == p.sampleRate && after.sequence == p.sequence + 1 &&
+                    after.timestamp > p.timestamp &&
+                    std::abs((double(after.timestamp) - double(p.timestamp)) / 1e9 - duration) <=
+                        2.0 / p.sampleRate)
+                    next = &after;
+            }
+            double const delta = (double(start) - double(p.timestamp)) / 1e9;
+            double const lastTime = double(p.frames - 1) / p.sampleRate;
+            double const length =
+                next ? (double(next->timestamp) - double(p.timestamp)) / 1e9 : duration;
             if (delta >= length || delta + double(frames) / blockRate < 0) continue;
-            for (size_t i = 0; i < frames; ++i) {
-                double time = delta + double(i) / blockRate;
-                if (time < 0 || time >= length) continue;
-                unsigned a = std::min(unsigned(time * p.sampleRate), p.frames - 1);
-                bool seam = a + 1 == p.frames;
-                double blend = seam ? (next ? (time - lastTime) / (length - lastTime) : 0) :
-                                      time * p.sampleRate - a;
-                for (unsigned ch = 0; ch < 2; ++ch) {
-                    float from = p.samples[a * 2 + ch],
-                          to = seam ? (next ? next->samples[ch] : from) : p.samples[(a + 1) * 2 + ch];
-                    output[i * 2 + ch] +=
-                        gain * float(double(from) + (double(to) - double(from)) * blend);
+            size_t iBegin =
+                delta >= 0 ? size_t(0) : std::min(frames, size_t(std::ceil(-delta * blockRate)));
+            while (iBegin > 0 && delta + double(iBegin - 1) / blockRate >= 0)
+                --iBegin;
+            while (iBegin < frames && delta + double(iBegin) / blockRate < 0)
+                ++iBegin;
+            double const endEst = (length - delta) * blockRate;
+            size_t iEnd = endEst <= 0    ? size_t(0) :
+                endEst >= double(frames) ? frames :
+                                           size_t(std::ceil(endEst));
+            while (iEnd > iBegin && delta + double(iEnd - 1) / blockRate >= length)
+                --iEnd;
+            while (iEnd < frames && delta + double(iEnd) / blockRate < length)
+                ++iEnd;
+            if (iBegin >= iEnd) continue;
+            double const sr = double(p.sampleRate);
+            double const seamEst = (lastTime - delta) * blockRate;
+            size_t iSeam = seamEst <= double(iBegin) ? iBegin :
+                seamEst >= double(iEnd)              ? iEnd :
+                                                       size_t(std::ceil(seamEst));
+            while (iSeam > iBegin &&
+                   unsigned((delta + double(iSeam - 1) / blockRate) * sr) >= p.frames - 1)
+                --iSeam;
+            while (iSeam < iEnd && unsigned((delta + double(iSeam) / blockRate) * sr) < p.frames - 1)
+                ++iSeam;
+            for (size_t i = iBegin; i < iSeam; ++i) {
+                double const time = delta + double(i) / blockRate;
+                double const pos = time * sr;
+                unsigned const a = unsigned(pos);
+                double const blend = pos - double(a);
+                float const f0 = p.samples[a * 2];
+                float const f1 = p.samples[a * 2 + 1];
+                float const t0 = p.samples[a * 2 + 2];
+                float const t1 = p.samples[a * 2 + 3];
+                output[i * 2] += gain * float(double(f0) + (double(t0) - double(f0)) * blend);
+                output[i * 2 + 1] += gain * float(double(f1) + (double(t1) - double(f1)) * blend);
+            }
+            if (iSeam < iEnd) {
+                unsigned const last = p.frames - 1;
+                float const f0 = p.samples[last * 2];
+                float const f1 = p.samples[last * 2 + 1];
+                if (next && length > lastTime) {
+                    float const t0 = next->samples[0];
+                    float const t1 = next->samples[1];
+                    for (size_t i = iSeam; i < iEnd; ++i) {
+                        double const time = delta + double(i) / blockRate;
+                        double const blend = (time - lastTime) / (length - lastTime);
+                        output[i * 2] += gain * float(double(f0) + (double(t0) - double(f0)) * blend);
+                        output[i * 2 + 1] +=
+                            gain * float(double(f1) + (double(t1) - double(f1)) * blend);
+                    }
+                }
+                else {
+                    float const s0 = gain * f0;
+                    float const s1 = gain * f1;
+                    for (size_t i = iSeam; i < iEnd; ++i) {
+                        output[i * 2] += s0;
+                        output[i * 2 + 1] += s1;
+                    }
                 }
             }
         }
@@ -970,36 +1359,54 @@ struct SongSource {
     LinuxPaths paths;
 #endif
 
-    // Opens the packet's song in the voice when its path changes. At most once a second it also
-    // reopens the file if it changed on disk, and retries a failed open every 30 s.
     void followFile(Voice& v, SongLinkPacket const& p) {
-        bool pathChanged = v.loadedPath != p.path;
+        bool const pathChanged = v.loadedPath != p.path;
         if (!pathChanged && (!p.path[0] || Clock::now() < v.retryAt)) return;
-        std::string newPath = p.path;
         auto& decoder = v.decoder;
-        std::string resolved = newPath;
-#if defined(__linux__)
-        resolved = paths.resolve(newPath);
-#endif
-        std::error_code error;
-        bool local = !resolved.empty() && localSongPath(resolved);
-        auto file = std::filesystem::path(std::u8string(resolved.begin(), resolved.end()));
+        std::string resolved;
+        uintmax_t size = 0;
+        std::filesystem::file_time_type modified{};
+        bool available = false;
+        auto statPath = [&](std::string const& candidate) {
+            bool const local = !candidate.empty() && localSongPath(candidate);
+            if (!local) {
+                size = 0;
+                modified = {};
+                return false;
+            }
+            std::error_code error;
+            auto file = std::filesystem::path(std::u8string(candidate.begin(), candidate.end()));
 #ifdef OBS_JUKEBOX_QA
-        if (local) ++testStatCount;
+            ++testStatCount;
 #endif
-        auto size = local ? std::filesystem::file_size(file, error) : 0;
-        auto modified = !local || error ? std::filesystem::file_time_type{} :
-                                          std::filesystem::last_write_time(file, error);
-        bool available = local && !error;
-        bool fileChanged = resolved != v.resolvedPath || available != v.fileAvailable ||
+            size = std::filesystem::file_size(file, error);
+            modified = error ? std::filesystem::file_time_type{} :
+                               std::filesystem::last_write_time(file, error);
+            return !error;
+        };
+#if defined(__linux__)
+        if (!pathChanged && v.fileAvailable && !v.resolvedPath.empty()) {
+            resolved = v.resolvedPath;
+            available = statPath(resolved);
+        }
+        if (!available) {
+            resolved = paths.resolve(p.path);
+            if (resolved != v.resolvedPath || pathChanged || !v.fileAvailable)
+                available = statPath(resolved);
+        }
+#else
+        resolved = p.path;
+        available = statPath(resolved);
+#endif
+        bool const fileChanged = resolved != v.resolvedPath || available != v.fileAvailable ||
             (available && (size != v.loadedSize || modified != v.loadedWriteTime));
         if (pathChanged || fileChanged || (!decoder.ready() && Clock::now() >= v.reopenAt)) {
             v.captureTail();
             decoder.open(resolved);
             v.reopenAt = Clock::now() + std::chrono::seconds(30);
-            v.loadedPath = newPath;
+            v.loadedPath = p.path;
             v.lastEpoch = ~0u;
-            if (!newPath.empty() && (pathChanged || fileChanged || decoder.ready())) {
+            if (p.path[0] && (pathChanged || fileChanged || decoder.ready())) {
                 if (decoder.ready()) blog(LOG_INFO, "[OBS Jukebox] Decoder ready: %s", p.song);
                 else
                     blog(
@@ -1010,20 +1417,22 @@ struct SongSource {
                     );
             }
         }
-        v.resolvedPath = resolved;
+        v.resolvedPath = std::move(resolved);
         v.fileAvailable = available;
         v.loadedSize = size;
         v.loadedWriteTime = modified;
         v.retryAt = Clock::now() + std::chrono::seconds(1);
     }
 
-    // A packet that is no longer live only fades out what was playing.
     void renderVoice(
         Voice& v, SongLinkPacket const& p, size_t frames, uint64_t time, bool live,
         std::string& decoderError
     ) {
         v.lastUsed = p.timestamp;
-        if (!live && !v.wasPlaying && v.tailRead >= declickFrames) return;
+        if (!live && !v.wasPlaying && v.tailRead >= declickFrames) {
+            std::fill_n(voiceAudio.data(), frames * 2, 0.f);
+            return;
+        }
         followFile(v, p);
         auto& decoder = v.decoder;
         double age = double(int64_t(time) - int64_t(p.timestamp)) / 1e9;
@@ -1040,7 +1449,6 @@ struct SongSource {
         bool seek = playing &&
             (v.lastEpoch != p.epoch || !v.wasPlaying || std::abs(decoder.position - target) > .04);
         if (!playing || seek) v.captureTail();
-        voiceAudio.fill(0);
         if (seek) {
             playing = decoder.seek(target);
             v.fadeIn = 0;
@@ -1070,6 +1478,11 @@ struct SongSource {
                     }
                 }
             }
+            if (rendered < frames)
+                std::fill_n(voiceAudio.data() + rendered * 2, (frames - rendered) * 2, 0.f);
+        }
+        else {
+            std::fill_n(voiceAudio.data(), frames * 2, 0.f);
         }
         if (expectedAudio && (!playing || starved)) {
             if (!v.starvedSince) v.starvedSince = time;
@@ -1089,13 +1502,25 @@ struct SongSource {
         else {
             v.starvedSince = 0;
         }
-        if (audible)
-            for (size_t j = 0; j < frames; ++j) {
-                float gain = p.musicVolume * songGainAt(p, frameTime(time, j)) * v.nextFadeIn();
-                for (size_t ch = 0; ch < 2; ++ch)
-                    voiceAudio[j * 2 + ch] *= gain;
-                v.lastGain = gain;
+        if (audible) {
+            if (p.fadeCount == 0 && v.fadeIn >= declickFrames) {
+                float const gain = p.musicVolume * p.triggerGain;
+                if (gain != 1.f) {
+                    for (size_t j = 0; j < frames * 2; ++j)
+                        voiceAudio[j] *= gain;
+                }
+                if (frames) v.lastGain = gain;
             }
+            else {
+                for (size_t j = 0; j < frames; ++j) {
+                    float const gain =
+                        p.musicVolume * songGainAt(p, frameTime(time, j)) * v.nextFadeIn();
+                    voiceAudio[j * 2] *= gain;
+                    voiceAudio[j * 2 + 1] *= gain;
+                    v.lastGain = gain;
+                }
+            }
+        }
         v.mixTail(voiceAudio.data(), frames);
         if (p.path[0] && !decoder.error.empty()) decoderError = decoder.error;
         v.wasPlaying = playing;
@@ -1178,7 +1603,6 @@ struct SongSource {
                     std::clamp(frameAt(timestamp, p.timestamp + staleNs), first, end);
                 auto renderPart = [&](size_t from, size_t to, bool live) {
                     size_t const frames = to - from;
-                    voiceAudio.fill(0);
                     renderVoice(v, p, frames, frameTime(timestamp, from), live, decoderError);
                     processStages(
                         v.chain, v.chainSession, p.sessionID, voiceAudio.data(), frames, p.stages, p.stageCount
