@@ -50,7 +50,7 @@ struct CachedPlayback {
     std::optional<Choice> obs;
     Choice game;
     std::string normalizedGamePath;
-    bool obsReady = false;
+    ReplacementStatus status = ReplacementStatus::Same;
     Clock::time_point read{};
 };
 
@@ -116,13 +116,21 @@ class FileCache {
         bool exists = false;
         std::shared_ptr<matjson::Value const> json;
         bool pending = false;
+        bool isJson = false;
+        uint64_t generation = 0;
         Clock::time_point checked{}, used{};
+    };
+
+    struct Job {
+        std::string path;
+        bool json = false;
+        uint64_t generation = 0;
     };
 
     std::mutex mutex;
     std::condition_variable wake;
     std::unordered_map<std::string, Entry> entries;
-    std::deque<std::pair<std::string, bool>> jobs;
+    std::deque<Job> jobs;
     bool stopping = false;
     Clock::time_point lastPrune{};
     std::thread worker;
@@ -139,7 +147,7 @@ class FileCache {
 
     void run() {
         for (;;) {
-            std::pair<std::string, bool> job;
+            Job job;
             {
                 std::unique_lock lock(mutex);
                 wake.wait(lock, [this] {
@@ -151,8 +159,8 @@ class FileCache {
             }
             bool present = false;
             std::shared_ptr<matjson::Value const> parsed;
-            if (auto path = utf8Path(job.first)) {
-                if (job.second) {
+            if (auto path = utf8Path(job.path)) {
+                if (job.json) {
                     auto result = file::readJson(*path);
                     if (result && result.unwrap().isObject())
                         parsed = std::make_shared<matjson::Value const>(std::move(result.unwrap()));
@@ -167,7 +175,8 @@ class FileCache {
                 }
             }
             std::lock_guard lock(mutex);
-            auto& entry = entries[job.first];
+            auto& entry = entries[job.path];
+            if (entry.generation != job.generation) continue;
             entry.exists = present;
             if (parsed) entry.json = std::move(parsed);
             entry.pending = false;
@@ -190,10 +199,38 @@ public:
         if (worker.joinable()) worker.join();
     }
 
+    void invalidate(std::string const& path) {
+        if (path.empty()) return;
+        std::lock_guard lock(mutex);
+        auto found = entries.find(path);
+        if (found == entries.end()) return;
+        ++found->second.generation;
+        found->second.json.reset();
+        found->second.pending = false;
+        found->second.checked = {};
+    }
+
+    void invalidateJson() {
+        std::lock_guard lock(mutex);
+        for (auto& [path, entry] : entries) {
+            if (!entry.isJson) continue;
+            ++entry.generation;
+            entry.json.reset();
+            entry.pending = false;
+            entry.checked = {};
+        }
+    }
+
     bool known(std::string const& path) {
         std::lock_guard lock(mutex);
         auto found = entries.find(path);
         return found != entries.end() && found->second.checked != Clock::time_point{};
+    }
+
+    bool checking(std::string const& path, Clock::time_point since) {
+        std::lock_guard lock(mutex);
+        auto found = entries.find(path);
+        return found != entries.end() && (found->second.pending || found->second.checked > since);
     }
 
     std::pair<bool, std::shared_ptr<matjson::Value const>> get(std::string const& path, bool json = false) {
@@ -203,9 +240,11 @@ public:
         prune(now);
         auto& entry = entries[path];
         entry.used = now;
-        if (!stopping && !entry.pending && now - entry.checked >= std::chrono::seconds(1)) {
+        entry.isJson = entry.isJson || json;
+        if (!stopping && !entry.pending &&
+            (entry.checked == Clock::time_point{} || now - entry.checked >= std::chrono::seconds(1))) {
             entry.pending = true;
-            jobs.emplace_back(path, json);
+            jobs.push_back({path, json, entry.generation});
             wake.notify_one();
         }
         return {entry.exists, json ? entry.json : nullptr};
@@ -407,13 +446,14 @@ std::string normalizedMusicPath(std::string const& path) {
 std::unordered_map<std::string, std::pair<Choice, bool>> deferredDownloads;
 
 std::string download(Choice c, bool retry) {
+    auto now = Clock::now();
     c = resolved(c);
     if (exists(c.path)) {
         requests.erase(key(c.id, c.uid));
         return "";
     }
     auto k = key(c.id, c.uid);
-    if ((!c.path.empty() && !files().known(c.path)) || !files().known(manifestPath(c.id))) {
+    if (files().checking(c.path, now) || files().checking(manifestPath(c.id), now)) {
         deferredDownloads[k] = {c, retry};
         return "";
     }
@@ -462,8 +502,9 @@ Choice active(int id, matjson::Value const& m) {
 
 CachedPlayback& forPlayback(int id) {
     auto now = Clock::now();
-    if (auto found = playback.find(id);
-        found != playback.end() && now - found->second.read < std::chrono::seconds(1))
+    if (auto found = playback.find(id); found != playback.end() &&
+        found->second.status != ReplacementStatus::Checking &&
+        now - found->second.read < std::chrono::seconds(1))
         return found->second;
     CachedPlayback value;
     value.read = now;
@@ -472,9 +513,16 @@ CachedPlayback& forPlayback(int id) {
     value.game = active(id, data);
     value.normalizedGamePath = normalizedMusicPath(value.game.path);
     if (auto picked = choice(id)) {
+        bool pending = !m && files().checking(manifestPath(id), now);
+        if (value.game.original && !exists(value.game.path) && files().checking(value.game.path, now))
+            pending = true;
         value.obs = resolved(*picked, data);
-        value.obsReady = exists(value.obs->path);
-        if (value.obsReady) requests.erase(key(id, value.obs->uid));
+        auto const& path = value.obs->path;
+        bool ready = exists(path);
+        if (!ready && files().checking(path, now)) pending = true;
+        value.status =
+            replacementStatus(value.normalizedGamePath, normalizedMusicPath(path), pending, ready);
+        if (ready) requests.erase(key(id, value.obs->uid));
     }
     return playback.insert_or_assign(id, std::move(value)).first->second;
 }
@@ -676,6 +724,7 @@ void select(jukebox::NongCell* cell) {
     c.name = ui->m_songName;
     if (auto old = choice(c.id); old && (old->uid == c.uid || (old->original && c.original))) {
         clear(c.id);
+        refreshUI();
         return;
     }
     // Jukebox's index serializer can leave parentID null; without it the path falls back to
@@ -764,15 +813,18 @@ void observeList(CCNode* node) {
 Readiness prepare(GJGameLevel* level, bool retry) {
     if (!Mod::get()->getSettingValue<bool>("enabled") || !level || !cellLayoutMatches()) return {};
     int id = songID(level);
-    if (retry) invalidate(id);
+    if (retry) {
+        invalidate(id);
+        files().invalidate(manifestPath(id));
+    }
     auto cached = forPlayback(id);
     // GD owns its own downloads. An unavailable OBS replacement never gates Play.
-    if (!cached.obs || cached.obsReady) return {};
+    if (!cached.obs || cached.status == ReplacementStatus::Same ||
+        cached.status == ReplacementStatus::Separate)
+        return {};
     if (retry) requests.erase(key(id, cached.obs->uid));
     auto error = download(*cached.obs, retry);
-    // A cache probe in flight is not evidence that a local file is missing.
-    if (!cached.obs->path.empty() && !files().known(cached.obs->path)) return {false, ""};
-    return {false, error.empty() ? "OBS replacement unavailable" : error};
+    return {false, error};
 }
 
 LevelSongs snapshotSongs(GJGameLevel* level) {
@@ -780,39 +832,62 @@ LevelSongs snapshotSongs(GJGameLevel* level) {
     return levelSongIDs(id, level->m_songIDs);
 }
 
-void fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source) {
+SongPreview preview(int id) {
+    if (!cellLayoutMatches()) return {};
+    auto const& cached = forPlayback(id);
+    if (cached.status != ReplacementStatus::Separate) return {cached.status, {}, {}, 0};
+    double baseOffset = (double(cached.obs->offset) - cached.game.offset) / 1000.0;
+    return {cached.status, cached.game.path, cached.obs->path, baseOffset};
+}
+
+SongPreview preview(LevelSongs const& songs, MusicSource const& source) {
+    if (!cellLayoutMatches() || source.path.empty()) return {};
+    std::vector<MusicCandidate> candidates;
+    bool checking = false;
+    for (auto const* ids : {&songs, &source.extraIDs}) {
+        for (int id : *ids) {
+            auto const& cached = forPlayback(id);
+            if (cached.status == ReplacementStatus::Checking) checking = true;
+            candidates.push_back({id, cached.normalizedGamePath});
+        }
+    }
+    auto matched = songForPath(normalizedMusicPath(source.path), candidates);
+    if (!matched)
+        return {checking ? ReplacementStatus::Checking : ReplacementStatus::Same, {}, {}, 0};
+    auto const& cached = forPlayback(*matched);
+    if (cached.status != ReplacementStatus::Separate) return {cached.status, {}, {}, 0};
+    auto game = CCFileUtils::get()->fullPathForFilename(source.path.c_str(), false);
+    double baseOffset = (double(cached.obs->offset) - cached.game.offset) / 1000.0;
+    return {cached.status, game, cached.obs->path, baseOffset};
+}
+
+bool fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source, double levelOffset) {
     state.path.clear();
     state.song.clear();
-    if (!songs) return;
+    state.offset = 0;
+    if (!songs) return false;
     // GD's own file, by full path: GD keeps built-in songs as names relative to its resources.
     auto gameSong = [&] {
         state.song = "In-game song";
         if (!source.path.empty())
             state.path = CCFileUtils::get()->fullPathForFilename(source.path.c_str(), false);
+        return false;
     };
-    if (!cellLayoutMatches()) {
-        gameSong();
-        return;
-    }
-    if (source.path.empty()) return;
+    if (!cellLayoutMatches()) return gameSong();
+    if (source.path.empty()) return false;
     std::vector<MusicCandidate> candidates;
     for (auto const* ids : {songs, &source.extraIDs})
         for (int id : *ids)
             candidates.push_back({id, forPlayback(id).normalizedGamePath});
     auto const gamePath = normalizedMusicPath(source.path);
     auto matched = songForPath(gamePath, candidates);
-    if (!matched) {
-        gameSong();
-        return;
-    }
+    if (!matched) return gameSong();
     auto const& cached = forPlayback(*matched);
-    if (!cached.obs || !cached.obsReady) {
-        gameSong();
-        return;
-    }
+    if (cached.status != ReplacementStatus::Separate) return gameSong();
     state.song = cached.obs->name;
     state.path = cached.obs->path;
-    state.offset += (cached.obs->offset - cached.game.offset) / 1000.0;
+    state.offset = levelOffset + (double(cached.obs->offset) - cached.game.offset) / 1000.0;
+    return true;
 }
 
 void initialize() {
@@ -820,6 +895,7 @@ void initialize() {
     jukebox::event::IndexesLoaded()
         .listen([] {
             playback.clear();
+            files().invalidateJson();
             for (auto& [key, request] : requests)
                 if (!request.pending) request.error.clear();
         })
@@ -827,21 +903,20 @@ void initialize() {
     jukebox::event::SongStateChanged()
         .listen([](jukebox::event::SongStateChangedData const&) {
             playback.clear();
+            files().invalidateJson();
         })
         .leak();
     jukebox::event::ManualSongAdded()
         .listen([](jukebox::event::ManualSongAddedData const& event) {
             auto song = event.song();
             auto meta = song->metadata();
+            auto songPath = song->path().has_value() ? song->path()->string() : "";
             addedSongs[key(meta->gdID, meta->uniqueID)] = {
-                meta->gdID,
-                meta->startOffset,
-                meta->uniqueID,
-                meta->name,
-                song->path().has_value() ? song->path()->string() : "",
-                false
+                meta->gdID, meta->startOffset, meta->uniqueID, meta->name, songPath, false
             };
             invalidate(meta->gdID);
+            files().invalidate(manifestPath(meta->gdID));
+            files().invalidate(songPath);
         })
         .leak();
 #ifndef GEODE_IS_MACOS
@@ -859,11 +934,14 @@ void initialize() {
         .listen([](jukebox::event::SongDownloadFinishedData const& event) {
             auto song = event.destination();
             auto meta = song->metadata();
+            auto songPath = song->path().has_value() ? song->path()->string() : "";
             requests.erase(key(meta->gdID, meta->uniqueID));
             invalidate(meta->gdID);
+            files().invalidate(manifestPath(meta->gdID));
+            files().invalidate(songPath);
             addedSongs.erase(key(meta->gdID, meta->uniqueID));
             if (auto c = choice(meta->gdID); c && c->uid == meta->uniqueID) {
-                c->path = song->path().has_value() ? song->path()->string() : "";
+                c->path = songPath;
                 c->offset = meta->startOffset;
                 c->name = meta->name;
                 store(*c);
@@ -883,6 +961,7 @@ void initialize() {
     jukebox::event::NongDeleted()
         .listen([](jukebox::event::NongDeletedData const& event) {
             invalidate(event.gdId());
+            files().invalidate(manifestPath(event.gdId()));
             addedSongs.erase(key(event.gdId(), std::string(event.uniqueId())));
             if (auto c = choice(event.gdId()); c && c->uid == event.uniqueId()) clear(event.gdId());
         })

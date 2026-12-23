@@ -1,4 +1,5 @@
 #include "../../src/PlaybackIdentity.hpp"
+#include "../../src/PauseSettings.hpp"
 #include "../../src/MusicSampling.hpp"
 #include "../../src/PitchStages.hpp"
 #include "../../src/GamePolicies.hpp"
@@ -24,6 +25,38 @@ static void check(bool condition, char const* description) {
 }
 
 int main() {
+    check(
+        pause_settings::parseOffset("-.125") == -.125 && pause_settings::parseOffset("7.5") == 7.5 &&
+            !pause_settings::parseOffset("1.2.3") && !pause_settings::parseOffset("1-2"),
+        "typed offsets accept signed decimals beyond the slider but reject trailing input"
+    );
+    Waveform track;
+    track.peaks.resize(Waveform::columns + 2 * Waveform::range * Waveform::perSecond);
+    track.peaks[track.peaks.size() / 2] = .5f;
+    check(
+        track.window(0).size() == Waveform::perSecond && track.window(0)[Waveform::columns / 2] == .5f,
+        "a one-second preview centers the file start at zero offset"
+    );
+    track.peaks[track.peaks.size() / 2 + 51] = 1.f;
+    check(
+        track.window(.17)[Waveform::columns / 2] == 1.f,
+        "a positive OBS offset brings a later beat to the file start marker"
+    );
+    check(
+        track.window(-.17)[Waveform::columns / 2 + 102] == 1.f,
+        "a negative OBS offset delays the beat"
+    );
+    check(
+        track.window(-double(Waveform::range)).size() == Waveform::columns &&
+            track.window(double(Waveform::range)).size() == Waveform::columns &&
+            track.window(double(Waveform::range) + .01).empty(),
+        "both preview endpoints fit the decoded window and larger offsets need a new window"
+    );
+    SongPreview withBase{ReplacementStatus::Separate, "/game.mp3", "/obs.mp3", .17};
+    check(
+        track.window(0. + withBase.baseOffset)[Waveform::columns / 2] == 1.f,
+        "Jukebox startOffset shifts the zero-offset preview to match OBS playback"
+    );
     std::unordered_map<std::string, int> owners;
     int next = 0;
     auto claim = [&](std::string saved, int owner) {
@@ -111,6 +144,21 @@ int main() {
     check(
         songForPath("/nongs/song-b.mp3", songs) == 456,
         "duplicate candidates for the same ID are harmless"
+    );
+    check(
+        replacementStatus("/1546698.mp3", "", true, false) == ReplacementStatus::Checking &&
+            replacementStatus("/1546698.mp3", "/mix.mp3", true, false) == ReplacementStatus::Checking,
+        "a pending manifest or file check is not a missing OBS song"
+    );
+    check(
+        replacementStatus("/1546698.mp3", "/mix.mp3", false, true) == ReplacementStatus::Separate &&
+            replacementStatus("/mix.mp3", "/mix.mp3", false, true) == ReplacementStatus::Same &&
+            replacementStatus("/mix.mp3", "/1546698.mp3", false, true) == ReplacementStatus::Separate,
+        "timing depends on distinct files even when OBS uses the original download"
+    );
+    check(
+        replacementStatus("/1546698.mp3", "/mix.mp3", false, false) == ReplacementStatus::Missing,
+        "a confirmed missing selection is distinct from choosing the game song"
     );
     std::vector<MusicFade> fade{{100, 0.f}, {200, 1.f}, {300, 0.f}};
     check(musicFadeAt(fade, 100) == 0, "fade starts at specified parent DSP clock");

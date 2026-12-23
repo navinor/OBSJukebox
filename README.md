@@ -15,7 +15,7 @@ Separate GD/Song output for OBS. Also keeps sound effects. No driver/audio cable
 
 6. Install **Node IDs** from Geode's mod list in GD if you don't have it. OBS Jukebox doesn't load without it, and setup doesn't install it.
 
-Done! Change OBS/Game volume in pause menu. Other options in geode mod menu.
+Use the pause menu to change Game and OBS volume. Open the OBS Jukebox logo there for settings and song timing.
 
 If you didn't let setup add it (and always on macOS), add **GD Sounds** in OBS once after installation.
 
@@ -25,6 +25,13 @@ If you didn't let setup add it (and always on macOS), add **GD Sounds** in OBS o
 
 In Jukebox, check 'Game' for your in-game audio (not heard in OBS' output) and 'OBS' for the OBS output (not heard in game)
 Toggle between Game/OBS volume control in pause menu.
+
+When the songs differ, pause and click the OBS Jukebox logo. The mirrored orange waveforms show −0.5 to +0.5 seconds, with Game above the center line and OBS below it. At zero offset, both files start at the vertical 0s marker.
+
+Drag the slider (±0.5 seconds) to align the OBS waveform against the Game waveform, use the arrows for 0.01-second steps, or type any larger offset in seconds. Positive values play the OBS song earlier. Click **Apply** to save the offset for this level. When both outputs use the same song, OBS ignores the saved offset.
+
+Waveform previews support MP3, WAV, FLAC and Ogg Vorbis. You can still adjust timing when a preview is unavailable.
+
 <img width="1848" height="285" alt="image" src="https://github.com/user-attachments/assets/11024e80-051b-41e3-87dd-5e31e00a6cb8" />
 
 Update the mod and the OBS plugin together. This version of each only works with the other, and OBS's source properties say which one to update.

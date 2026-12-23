@@ -35,6 +35,28 @@ struct MusicCandidate {
     std::string path;
 };
 
+enum class ReplacementStatus {
+    Same,
+    Checking,
+    Missing,
+    Separate
+};
+
+inline ReplacementStatus replacementStatus(
+    std::string_view game, std::string_view obs, bool pending, bool ready
+) {
+    if (pending) return ReplacementStatus::Checking;
+    if (!ready || obs.empty()) return ReplacementStatus::Missing;
+    if (game.empty() || game == obs) return ReplacementStatus::Same;
+    return ReplacementStatus::Separate;
+}
+
+struct SongPreview {
+    ReplacementStatus status = ReplacementStatus::Same;
+    std::string game, obs;
+    double baseOffset = 0;
+};
+
 inline std::optional<int> songForPath(
     std::string_view path, std::vector<MusicCandidate> const& candidates
 ) {
