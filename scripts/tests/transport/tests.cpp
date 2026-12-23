@@ -3,12 +3,15 @@
 #include "../../../src/AudioDownmix.hpp"
 #include "../../../src/LinkKey.hpp"
 #include "../../../src/LinkPacket.hpp"
+#include "../../../src/ShmLink.hpp"
 #include "../../../src/Socket.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <random>
+#include <thread>
 #ifndef _WIN32
     #include <sys/resource.h>
 #endif
@@ -135,9 +138,121 @@ static void shaInstructionChecks() {
                 "No SHA instruction path for this CPU; portable rounds only\n");
 }
 
+static void shmLinkChecks() {
+    using namespace separate_song::shm;
+    auto ring = std::make_unique<SeqlockRing<SongLinkPacket, SONG_RING_CAPACITY>>();
+    uint64_t readSeq = 0;
+    SongLinkPacket out{};
+    assert(!ring->pop(readSeq, out));
+    for (uint32_t i = 0; i < 400; ++i) {
+        SongLinkPacket p;
+        p.epoch = i;
+        p.sessionID = 100;
+        ring->push(p);
+    }
+    uint32_t popped = 0;
+    uint32_t firstEpoch = 0, lastEpoch = 0;
+    while (ring->pop(readSeq, out)) {
+        if (popped == 0) firstEpoch = out.epoch;
+        lastEpoch = out.epoch;
+        ++popped;
+    }
+    assert(popped == SONG_RING_CAPACITY && firstEpoch == 400 - SONG_RING_CAPACITY && lastEpoch == 399);
+    assert(readSeq == 400);
+
+    uint64_t const beforeCrash = ring->writeSeq.load();
+    ring->slots[beforeCrash & ring->mask].seq.store(beforeCrash * 2 + 1, std::memory_order_relaxed);
+    assert(!ring->pop(readSeq, out));
+    SongLinkPacket afterCrash;
+    afterCrash.epoch = 777;
+    afterCrash.sessionID = 200;
+    ring->push(afterCrash);
+    assert(ring->pop(readSeq, out) && out.epoch == 777 && out.sessionID == 200);
+
+    ring->slots[readSeq & ring->mask].seq.store((readSeq + 1) * 2 + 1, std::memory_order_relaxed);
+    SongLinkPacket next;
+    next.epoch = 778;
+    ring->push(next);
+    ring->slots[(readSeq)&ring->mask].seq.store((readSeq + 1) * 2 + 1, std::memory_order_relaxed);
+    SongLinkPacket afterTorn;
+    afterTorn.epoch = 779;
+    ring->push(afterTorn);
+    assert(ring->pop(readSeq, out) && out.epoch == 779);
+
+    uint64_t ahead = 99999;
+    assert(!ring->pop(ahead, out) && ahead == ring->writeSeq.load());
+
+#if defined(_WIN32) || defined(__APPLE__)
+    if (!isRunningUnderWine()) {
+    #ifdef _WIN32
+        int const testPort = 45000 + int(GetCurrentProcessId() % 15000);
+    #else
+        int const testPort = 45000 + int(::getpid() % 15000);
+    #endif
+        ShmConsumer consumer;
+        assert(consumer.open(testPort));
+        ShmProducer producer;
+        assert(producer.open(testPort));
+        bool duplicateConsumerOpened = true;
+        std::thread([&] {
+            ShmConsumer duplicateConsumer;
+            duplicateConsumerOpened = duplicateConsumer.open(testPort);
+            duplicateConsumer.close();
+        }).join();
+        assert(!duplicateConsumerOpened);
+        bool duplicateOpened = true;
+        std::thread([&] {
+            ShmProducer duplicate;
+            duplicateOpened = duplicate.open(testPort);
+            duplicate.shutdown();
+        }).join();
+        assert(!duplicateOpened);
+        SongLinkPacket s;
+        s.sessionID = 9001;
+        s.epoch = 55;
+        s.position = 3.25;
+        producer.pushSong(s);
+        SongLinkPacket got{};
+        assert(
+            consumer.popSong(got) && got.sessionID == 9001 && got.epoch == 55 && got.position == 3.25
+        );
+        consumer.acknowledgeSongs();
+        assert(producer.songAckSeq() > 0);
+        ShmEffectsPayload fx{};
+        fx.sessionID = 9001;
+        fx.sequence = 12;
+        fx.sampleRate = 48000;
+        fx.frames = 2;
+        fx.samples[0] = 0.5f;
+        fx.samples[3] = -0.25f;
+        producer.pushEffects(fx);
+        ShmEffectsPayload gotFx{};
+        assert(
+            consumer.popEffects(gotFx) && gotFx.sequence == 12 && gotFx.samples[0] == 0.5f &&
+            gotFx.samples[3] == -0.25f
+        );
+        producer.shutdown();
+        ShmProducer reopened;
+        assert(reopened.open(testPort));
+        s.sessionID = 9002;
+        s.epoch = 56;
+        reopened.pushSong(s);
+        assert(consumer.popSong(got) && got.sessionID == 9002 && got.epoch == 56);
+    #ifdef __APPLE__
+        struct stat dirStat{};
+        assert(::lstat(doorbellDirPath().c_str(), &dirStat) == 0);
+        assert(dirStat.st_uid == ::geteuid() && (dirStat.st_mode & 0077) == 0);
+    #endif
+        reopened.shutdown();
+        consumer.close();
+    }
+#endif
+}
+
 int main() {
     linkKeyChecks();
     shaInstructionChecks();
+    shmLinkChecks();
     using separate_song::downmixStereo;
     float mono[] = {.4f};
     assert(downmixStereo(mono, 1)[0] == .4f && downmixStereo(mono, 1)[1] == .4f);

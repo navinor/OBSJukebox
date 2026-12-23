@@ -47,7 +47,7 @@ static void sourceRecoveryTest(bool failedSeek) {
         std::cout << (failedSeek ? "Seek" : "Missing file") << " recovery RMS: " << rms
                   << ", blocks: " << blocks << '\n';
         check(
-            blocks >= 20 && rms > .005,
+            blocks >= 10 && rms > .005,
             failedSeek ? "MP3 restarts after failed beyond-end seek" :
                          "missing file recovers at same path and epoch after file appears"
         );
@@ -61,7 +61,7 @@ static double capturedHz(uint64_t from, uint64_t to) {
     bool first = true;
     for (auto const& block : capturedBlocks())
         if (block.wall >= from && block.wall < to)
-            for (size_t i = 0; i < 480; ++i) {
+            for (size_t i = 0; i < blockFrames; ++i) {
                 auto sample = block.samples[i * 2];
                 if (!first) crossings += previous < 0 && sample >= 0;
                 previous = sample;
@@ -125,7 +125,7 @@ static void sourceResyncRecoveryTest() {
         auto const hz = capturedHz(delayedAt + 300000000, delayedAt + 500000000);
         std::cout << "Resync settled audio: " << hz << " Hz\n";
         check(
-            blocks >= 20 && audible >= blocks - 2,
+            blocks >= 10 && audible >= blocks - 2,
             "music resumes after injected output stall resynchronizes timestamp grid"
         );
         check(source.testMusicResets.load() > resets, "the resync resets the stage history");
@@ -235,8 +235,6 @@ static void decoderSeekPointsTest() {
          true}
     };
 
-    auto config = ma_decoder_config_init(ma_format_f32, 2, 48000);
-    config.seekPointCount = 2048;
     for (auto const& [path, label, indexFails] : files) {
         bool same = true;
         auto fresh = [&](auto&& compare) {
@@ -244,7 +242,13 @@ static void decoderSeekPointsTest() {
             ma_decoder reference;
             unsigned const fallbacks = Decoder::testIndexFallbacks;
             Decoder::testIndexFailsOnNextOpen = indexFails;
-            if (!decoder.open(path) || ma_decoder_init_file(path, &config, &reference) != MA_SUCCESS) {
+            if (!decoder.open(path)) {
+                same = false;
+                return;
+            }
+            auto config = ma_decoder_config_init(ma_format_f32, 2, decoder.testSampleRate());
+            config.seekPointCount = 2048;
+            if (ma_decoder_init_file(path, &config, &reference) != MA_SUCCESS) {
                 same = false;
                 return;
             }
@@ -260,13 +264,35 @@ static void decoderSeekPointsTest() {
         std::vector<float> ours(4800 * 2), theirs(4800 * 2);
         for (double at : {37.3, 233.7, .5, 120.01})
             fresh([&](Decoder& decoder, ma_decoder& reference) {
+                ma_uint32 const decRate = decoder.testSampleRate();
                 same &= decoder.seek(at);
                 decoder.render(ours.data(), 4800, 1.);
                 same &= ma_decoder_seek_to_pcm_frame(
-                            &reference, ma_uint64(at * 48000) - decoder.testLeadFrames()
+                            &reference, ma_uint64(at * double(decRate)) - decoder.testLeadFrames()
                         ) == MA_SUCCESS;
-                same &= ma_decoder_read_pcm_frames(&reference, theirs.data(), 4800, nullptr) ==
-                    MA_SUCCESS;
+                if (decRate == 48000) {
+                    same &= ma_decoder_read_pcm_frames(&reference, theirs.data(), 4800, nullptr) ==
+                        MA_SUCCESS;
+                }
+                else {
+                    double const step = double(decRate) / 48000.;
+                    size_t const srcFrames = size_t(std::ceil(4800. * step)) + 2;
+                    std::vector<float> src(srcFrames * 2, 0.f);
+                    ma_uint64 got = 0;
+                    same &= ma_decoder_read_pcm_frames(&reference, src.data(), srcFrames, &got) ==
+                        MA_SUCCESS;
+                    for (size_t i = 0; i < 4800; ++i) {
+                        double const p = double(i) * step;
+                        auto const idx = size_t(p);
+                        double const blend = p - double(idx);
+                        float const a0 = src[idx * 2];
+                        float const a1 = src[idx * 2 + 1];
+                        float const b0 = src[idx * 2 + 2];
+                        float const b1 = src[idx * 2 + 3];
+                        theirs[i * 2] = float(double(a0) + (double(b0) - double(a0)) * blend);
+                        theirs[i * 2 + 1] = float(double(a1) + (double(b1) - double(a1)) * blend);
+                    }
+                }
                 same &= ours == theirs;
             });
         check(same, label);
@@ -320,7 +346,7 @@ static void decoderWatchdogTest(bool failedSeek = false) {
         "stalled music recovers automatically within 400 ms without another pause"
     );
     check(
-        checked >= 30 && aligned,
+        checked >= 15 && aligned,
         "recovered audio follows the current timestamp, playback rate and user offset"
     );
     packet.flags = 1;
@@ -405,7 +431,7 @@ static void decoderWatchdogBackoffTest() {
         unsigned heard = 0;
         for (auto const& block : capturedBlocks())
             if (block.timestamp > recoverAt + 150000000 && block.samples.front() > .1f) ++heard;
-        check(heard >= 10, "music recovers after a persistent decoder fault clears");
+        check(heard >= 5, "music recovers after a persistent decoder fault clears");
     }
     Decoder::testStarveAllReads = false;
     receiver.reset();

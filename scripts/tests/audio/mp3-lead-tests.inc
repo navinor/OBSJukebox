@@ -16,8 +16,8 @@ static void mp3LeadTest() {
          "a Xing header delays the first audio by the encoder delay"},
         {"artifacts/audio-tests/long-44k.mp3",
          44100,
-         2457,
-         "a 44.1 kHz Info header scales the delay to 48 kHz"},
+         2257,
+         "a 44.1 kHz Info header keeps its native delay"},
         {"artifacts/audio-tests/long-22k.mp3",
          22050,
          3659,
@@ -28,38 +28,77 @@ static void mp3LeadTest() {
          "a lead longer than the decoder's window stays whole"},
         {"artifacts/audio-tests/long-noxing.mp3", 48000, 0, "an untagged MP3 keeps its timing"},
     };
-    auto config = ma_decoder_config_init(ma_format_f32, 2, 48000);
-    config.seekPointCount = 2048;
     std::vector<float> ours, theirs;
-    auto reference = [&](ma_decoder& plain, ma_uint64 frame, size_t frames) {
-        theirs.assign(frames * 2, 0.f);
-        return ma_decoder_seek_to_pcm_frame(&plain, frame) == MA_SUCCESS &&
-            ma_decoder_read_pcm_frames(&plain, theirs.data(), frames, nullptr) == MA_SUCCESS;
+    auto reference = [&](ma_decoder& plain,
+                         ma_uint32 decRate,
+                         ma_uint64 frame,
+                         size_t zeros,
+                         double initialPhase,
+                         size_t outFrames) {
+        theirs.assign(outFrames * 2, 0.f);
+        if (decRate == 48000 && initialPhase == 0) {
+            if (outFrames <= zeros) return true;
+            return ma_decoder_seek_to_pcm_frame(&plain, frame) == MA_SUCCESS &&
+                ma_decoder_read_pcm_frames(
+                    &plain, theirs.data() + zeros * 2, outFrames - zeros, nullptr
+                ) == MA_SUCCESS;
+        }
+        double const step = double(decRate) / 48000.;
+        size_t const totalSrc = size_t(std::ceil(initialPhase + double(outFrames) * step)) + 2;
+        std::vector<float> src(totalSrc * 2, 0.f);
+        if (totalSrc > zeros) {
+            if (ma_decoder_seek_to_pcm_frame(&plain, frame) != MA_SUCCESS) return false;
+            ma_uint64 got = 0;
+            if (ma_decoder_read_pcm_frames(&plain, src.data() + zeros * 2, totalSrc - zeros, &got) !=
+                MA_SUCCESS)
+                return false;
+            src.resize((zeros + size_t(got)) * 2);
+        }
+        size_t const available = src.size() / 2;
+        for (size_t i = 0; i < outFrames; ++i) {
+            double const p = initialPhase + double(i) * step;
+            auto const at = size_t(p);
+            double const blend = p - double(at);
+            for (size_t ch = 0; ch < 2; ++ch) {
+                float const a = at < available ? src[at * 2 + ch] : 0.f;
+                float const b = at + 1 < available ? src[(at + 1) * 2 + ch] : a;
+                theirs[i * 2 + ch] = float(double(a) + (double(b) - double(a)) * blend);
+            }
+        }
+        return true;
+    };
+    auto matchesRef = [&](ma_uint32 decRate) {
+        if (decRate == 48000) return ours == theirs;
+        if (ours.size() != theirs.size()) return false;
+        for (size_t i = 0; i < ours.size(); ++i)
+            if (std::abs(ours[i] - theirs[i]) > 1e-6f) return false;
+        return true;
     };
     for (auto const& [path, rate, lead, label] : fixtures) {
         Decoder decoder;
-        ma_decoder plain{};
-        if (!decoder.open(path) || ma_decoder_init_file(path, &config, &plain) != MA_SUCCESS) {
+        if (!decoder.open(path)) {
             check(false, label);
             continue;
         }
-        ours.assign((lead + 4800) * 2, -1.f);
+        ma_uint32 const decRate = decoder.testSampleRate();
+        auto config = ma_decoder_config_init(ma_format_f32, 2, decRate);
+        config.seekPointCount = 2048;
+        ma_decoder plain{};
+        if (ma_decoder_init_file(path, &config, &plain) != MA_SUCCESS) {
+            check(false, label);
+            continue;
+        }
+        size_t const outLead = size_t(std::ceil(double(lead) * 48000. / double(decRate)));
+        ours.assign((outLead + 4800) * 2, -1.f);
         bool sought = decoder.seek(0), starved = false;
-        for (size_t at = 0; sought && at < lead + 4800; at += 480) {
-            size_t const count = std::min<size_t>(480, lead + 4800 - at);
+        for (size_t at = 0; sought && at < outLead + 4800; at += 480) {
+            size_t const count = std::min<size_t>(480, outLead + 4800 - at);
             decoder.render(ours.data() + at * 2, count, 1.);
             starved |= decoder.starvedBeforeEnd();
         }
         check(
-            sought && !starved && reference(plain, 0, 4800) &&
-                std::all_of(
-                    ours.begin(),
-                    ours.begin() + lead * 2,
-                    [](float s) {
-                        return s == 0;
-                    }
-                ) &&
-                std::equal(theirs.begin(), theirs.end(), ours.begin() + lead * 2),
+            sought && !starved && reference(plain, decRate, 0, lead, 0., outLead + 4800) &&
+                matchesRef(decRate),
             label
         );
 
@@ -76,23 +115,20 @@ static void mp3LeadTest() {
                     good = fresh.seek(from);
                     if (played) fresh.render(ours.data(), 480, 1.);
                 }
-                size_t const zeros = lead - size_t(seconds * 48000);
+                double const songFrame = seconds * double(decRate);
+                size_t const zeros = lead - size_t(songFrame);
+                double const initialPhase = songFrame - std::floor(songFrame);
+                size_t const outZeros =
+                    size_t(std::ceil((double(zeros) - initialPhase) * 48000. / double(decRate)));
                 good &= fresh.seek(seconds);
-                ours.assign((zeros + 4800) * 2, -1.f);
-                for (size_t at = 0; good && at < zeros + 4800; at += 480) {
-                    size_t const count = std::min<size_t>(480, zeros + 4800 - at);
+                ours.assign((outZeros + 4800) * 2, -1.f);
+                for (size_t at = 0; good && at < outZeros + 4800; at += 480) {
+                    size_t const count = std::min<size_t>(480, outZeros + 4800 - at);
                     fresh.render(ours.data() + at * 2, count, 1.);
                     good &= !fresh.starvedBeforeEnd();
                 }
-                good &= reference(freshReference, 0, 4800) &&
-                    std::all_of(
-                            ours.begin(),
-                            ours.begin() + zeros * 2,
-                            [](float s) {
-                                return s == 0;
-                            }
-                    ) &&
-                    std::equal(theirs.begin(), theirs.end(), ours.begin() + zeros * 2);
+                good &= reference(freshReference, decRate, 0, zeros, initialPhase, outZeros + 4800) &&
+                    matchesRef(decRate);
                 ma_decoder_uninit(&freshReference);
                 return good;
             };
@@ -103,7 +139,8 @@ static void mp3LeadTest() {
         }
 
         // A fresh pair per position keeps the resampler's history identical on both sides.
-        bool positioned = decoder.testLeadFrames() == lead;
+        bool positioned = decoder.testLeadFrames() == lead &&
+            decRate == (rate >= 32000 && rate <= 48000 ? rate : 48000u);
         Decoder::testIndexFailsOnNextOpen = true;
         Decoder unindexed;
         positioned &= unindexed.open(path) && unindexed.testLeadFrames() == lead;
@@ -118,8 +155,9 @@ static void mp3LeadTest() {
             positioned &= fresh.seek(t);
             fresh.render(ours.data(), 4800, 1.);
             positioned &= std::abs(fresh.position - (t + .1)) < 1e-9;
-            positioned &= reference(freshReference, ma_uint64(t * 48000) - lead, 4800);
-            positioned &= ours == theirs;
+            positioned &=
+                reference(freshReference, decRate, ma_uint64(t * double(decRate)) - lead, 0, 0., 4800);
+            positioned &= matchesRef(decRate);
             ma_decoder_uninit(&freshReference);
         }
         if (rate == 48000) {
@@ -135,7 +173,8 @@ static void mp3LeadTest() {
                 ours.assign(480 * 2, 0.f);
                 positioned &= window.seek(30.0625);
                 window.render(ours.data(), 480, 1.);
-                positioned &= reference(windowReference, ma_uint64(30.0625 * 48000) - lead, 480);
+                positioned &=
+                    reference(windowReference, decRate, ma_uint64(30.0625 * 48000) - lead, 0, 0., 480);
                 positioned &= ours == theirs;
                 ma_decoder_uninit(&windowReference);
             }
@@ -144,10 +183,11 @@ static void mp3LeadTest() {
 
         if (lead) {
             ma_uint64 const length = decoder.testLengthFrames();
-            bool const guarded = decoder.hasAudioAt(double(length - 4000) / 48000.) &&
-                !decoder.hasAudioAt(double(length + lead) / 48000.) &&
-                decoder.seek((double(length) + lead / 2.) / 48000.) &&
-                !decoder.seek((double(length + lead) + 480) / 48000.);
+            double const r = double(decRate);
+            bool const guarded = decoder.hasAudioAt(double(length - 4000) / r) &&
+                !decoder.hasAudioAt(double(length + lead) / r) &&
+                decoder.seek((double(length) + lead / 2.) / r) &&
+                !decoder.seek((double(length + lead) + 480) / r);
             check(guarded, (std::string(label) + ", the end guard includes the delay").c_str());
         }
         ma_decoder_uninit(&plain);

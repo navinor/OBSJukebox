@@ -117,5 +117,7 @@ ma_uint32 mp3LeadFrames(ma_decoder& decoder) {
     auto const& mp3 = static_cast<ma_mp3*>(decoder.pBackend)->dr;
     ma_uint32 const frameSamples = mp3.sampleRate < 32000 ? 576 : 1152;
     ma_uint64 const source = mp3.delayInPCMFrames + (mp3.isCBR ? frameSamples : 0);
-    return ma_uint32((source * 48000 + mp3.sampleRate / 2) / mp3.sampleRate);
+    return mp3.sampleRate == decoder.outputSampleRate ?
+        ma_uint32(source) :
+        ma_uint32((source * decoder.outputSampleRate + mp3.sampleRate / 2) / mp3.sampleRate);
 }
