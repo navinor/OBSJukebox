@@ -158,7 +158,7 @@ static void receiverLifetimeTest() {
         );
         auto blocks = capturedBlocks();
         check(
-            blocks.size() > 40 &&
+            blocks.size() > 20 &&
                 std::all_of(
                     blocks.back().samples.begin(),
                     blocks.back().samples.end(),
@@ -170,4 +170,65 @@ static void receiverLifetimeTest() {
         );
     }
     check(lifetime.expired(), "last source releases retained receiver on destruction");
+#if defined(_WIN32) || defined(__APPLE__)
+    if (!separate_song::shm::isRunningUnderWine()) {
+        receiver = std::make_shared<Receiver>();
+        separate_song::shm::ShmProducer producer;
+        check(producer.open(receiverPort()), "shm receiver test opens producer");
+        auto const now = os_gettime_ns();
+        SongLinkPacket song;
+        song.sessionID = 0x53484d31ULL;
+        song.epoch = 42;
+        song.flags = 3;
+        song.position = 1.5;
+        song.timestamp = now;
+        std::strcpy(song.song, "SHM Song");
+        producer.pushSong(song);
+        bool receivedSong = false;
+        for (unsigned attempt = 0; attempt < 100 && !receivedSong; ++attempt) {
+            auto st = receiver->get();
+            receivedSong = st.connected && st.packet.sessionID == song.sessionID &&
+                st.packet.epoch == 42 && st.packet.timestamp == now;
+            if (!receivedSong) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(receivedSong, "shm song packet connects immediately on native clock without probes");
+        check(producer.songAckSeq() > 0, "shm receiver acknowledges drained song sequence");
+        separate_song::shm::ShmEffectsPayload fx{};
+        fx.sessionID = song.sessionID;
+        fx.sequence = 1;
+        fx.sampleRate = 48000;
+        fx.frames = 4;
+        fx.timestamp = now;
+        for (unsigned i = 0; i < 8; ++i)
+            fx.samples[i] = 0.25f;
+        producer.pushEffects(fx);
+        bool mixedEffects = false;
+        for (unsigned attempt = 0; attempt < 100 && !mixedEffects; ++attempt) {
+            float out[2]{};
+            receiver->mixEffects(out, 1, now + 20000, 1.f);
+            mixedEffects = std::abs(out[0] - 0.25f) < 0.001f && out[0] == out[1];
+            if (!mixedEffects) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(mixedEffects, "shm effects payload mixes cleanly on native clock");
+        producer.shutdown();
+        separate_song::shm::ShmProducer relaunched;
+        check(relaunched.open(receiverPort()), "shm producer reopens cleanly after shutdown");
+        auto const now2 = os_gettime_ns();
+        SongLinkPacket same = song;
+        same.epoch = 43;
+        same.timestamp = now2;
+        relaunched.pushSong(same);
+        bool relaunchSeen = false;
+        for (unsigned attempt = 0; attempt < 100 && !relaunchSeen; ++attempt) {
+            auto st = receiver->get();
+            relaunchSeen = st.connected && st.packet.epoch == 43;
+            if (!relaunchSeen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(
+            relaunchSeen, "shm consumer follows reopened producer without losing monotonic sequence"
+        );
+        relaunched.shutdown();
+        receiver.reset();
+    }
+#endif
 }

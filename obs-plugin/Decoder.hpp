@@ -53,6 +53,7 @@ class Decoder {
     bool opened = false, seekValid = false;
     ma_uint64 lengthFrames = 0;
     ma_uint32 leadFrames = 0;
+    ma_uint32 sampleRate = 48000;
     ma_uint64 silence = 0;
 #ifdef _WIN32
     std::unique_ptr<WindowsMediaDecoder> windowsDecoder;
@@ -105,6 +106,7 @@ public:
         phase = 0;
         position = 0;
         leadFrames = 0;
+        sampleRate = 48000;
         silence = 0;
         unexpectedStarvation = false;
 #ifdef OBS_JUKEBOX_QA
@@ -128,7 +130,7 @@ public:
             error = "Only local song files can be played.";
             return false;
         }
-        auto config = ma_decoder_config_init(ma_format_f32, 2, 48000);
+        auto config = ma_decoder_config_init(ma_format_f32, 2, 0);
 #ifdef _WIN32
         auto wide = std::filesystem::path(std::u8string(path.begin(), path.end())).wstring();
         auto init = [&] {
@@ -140,6 +142,12 @@ public:
         };
 #endif
         auto result = init();
+        if (result == MA_SUCCESS &&
+            (decoder.outputSampleRate < 32000 || decoder.outputSampleRate > 48000)) {
+            ma_decoder_uninit(&decoder);
+            config.sampleRate = 48000;
+            result = init();
+        }
 #ifdef OBS_JUKEBOX_QA
         bool const indexFails = testIndexFailsOnNextOpen.exchange(false);
 #else
@@ -167,11 +175,13 @@ public:
         if (opened) {
 #ifdef _WIN32
             if (windowsDecoder) {
+                sampleRate = 48000;
                 lengthFrames = windowsDecoder->lengthInFrames();
             }
             else
 #endif
             {
+                sampleRate = decoder.outputSampleRate ? decoder.outputSampleRate : 48000;
                 if (!lengthFrames) ma_decoder_get_length_in_pcm_frames(&decoder, &lengthFrames);
                 leadFrames = mp3LeadFrames(decoder);
                 silence = leadFrames;
@@ -208,10 +218,15 @@ public:
     ma_uint32 testLeadFrames() const {
         return leadFrames;
     }
+
+    ma_uint32 testSampleRate() const {
+        return sampleRate;
+    }
 #endif
     bool hasAudioAt(double seconds) const {
         return opened && lengthFrames && std::isfinite(seconds) && seconds >= 0 &&
-            seconds * 48000 + 4800 < double(lengthFrames) + leadFrames;
+            seconds * double(sampleRate) + double(sampleRate) * .1 <
+            double(lengthFrames) + leadFrames;
     }
 
     bool seek(double seconds) {
@@ -234,8 +249,8 @@ public:
         ++testSeekCount;
 #endif
         // position is phase within the retained PCM window, not the backend's read-ahead cursor.
-        double cachedStart = position - (double(readPos) + phase) / 48000.;
-        double cachedPhase = (seconds - cachedStart) * 48000.;
+        double cachedStart = position - (double(readPos) + phase) / double(sampleRate);
+        double cachedPhase = (seconds - cachedStart) * double(sampleRate);
         if (seekValid && std::isfinite(cachedPhase) && cachedPhase >= 0 &&
             cachedPhase < double(count)) {
             readPos = size_t(cachedPhase);
@@ -250,7 +265,7 @@ public:
         seekValid = false;
         // Known EOF positions are rejected before the backend. An indexed MP3 seek past EOF can
         // leave the stream exhausted at zero, and miniaudio then skips the next seek(0).
-        double const songFrame = seconds * 48000;
+        double const songFrame = seconds * double(sampleRate);
         bool valid = std::isfinite(seconds) && seconds >= 0 && seconds <= maxSongSeconds &&
             (!lengthFrames || songFrame < double(lengthFrames) + leadFrames);
         if (valid) {
@@ -281,6 +296,23 @@ public:
             return;
         }
         size_t const cacheFrames = cache.size() / 2;
+        double const step = rate * double(sampleRate) / 48000.;
+        size_t maxChunk = frames;
+        if (step > 0 && std::isfinite(step)) {
+            double const limit = std::floor(double(cacheFrames - 4) / step);
+            if (limit < double(frames)) maxChunk = limit >= 1.0 ? size_t(limit) : size_t(1);
+        }
+        size_t done = 0;
+        while (done < frames) {
+            size_t const chunk = std::min(frames - done, maxChunk);
+            renderChunk(output + done * 2, chunk, rate, step);
+            done += chunk;
+        }
+    }
+
+private:
+    void renderChunk(float* output, size_t frames, double rate, double step) {
+        size_t const cacheFrames = cache.size() / 2;
         size_t available = count - readPos;
         size_t const consumed = phase >= double(available) ? available : size_t(phase);
         if (consumed) {
@@ -288,7 +320,7 @@ public:
             available -= consumed;
             phase -= consumed;
         }
-        size_t const needed = size_t(std::ceil(phase + frames * rate)) + 2;
+        size_t const needed = size_t(std::ceil(phase + frames * step)) + 2;
         if (available < needed) {
             if (readPos && cacheFrames - readPos < needed) {
                 if (available)
@@ -326,11 +358,11 @@ public:
         }
         float const* src = cache.data() + readPos * 2;
         double const phase0 = phase;
-        double const endPhase = phase0 + double(frames - 1) * rate;
-        if (available >= 2 && phase0 >= 0 && rate >= 0 && std::isfinite(endPhase) &&
+        double const endPhase = phase0 + double(frames - 1) * step;
+        if (available >= 2 && phase0 >= 0 && step >= 0 && std::isfinite(endPhase) &&
             endPhase >= 0 && endPhase < double(available - 1)) {
             for (size_t i = 0; i < frames; ++i) {
-                double const p = phase0 + double(i) * rate;
+                double const p = phase0 + double(i) * step;
                 auto const at = size_t(p);
                 double const blend = p - double(at);
                 float const a0 = src[at * 2];
@@ -340,7 +372,7 @@ public:
                 output[i * 2] = float(double(a0) + (double(b0) - double(a0)) * blend);
                 output[i * 2 + 1] = float(double(a1) + (double(b1) - double(a1)) * blend);
             }
-            phase = phase0 + double(frames) * rate;
+            phase = phase0 + double(frames) * step;
         }
         else {
             for (size_t i = 0; i < frames; ++i) {
@@ -355,7 +387,7 @@ public:
                                 b = at + 1 < available ? src[(at + 1) * 2 + ch] : a;
                     output[i * 2 + ch] = float(double(a) + (double(b) - double(a)) * blend);
                 }
-                phase += rate;
+                phase += step;
             }
         }
         position += frames * rate / 48000.;

@@ -5,7 +5,7 @@
     #include "Socket.hpp"
     #include <windows.h>
 #elif defined(__APPLE__)
-    #include <mach/mach_time.h>
+    #include <time.h>
 #endif
 inline uint64_t monotonicNowNs() {
 #ifdef _WIN32
@@ -19,13 +19,7 @@ inline uint64_t monotonicNowNs() {
     auto t = uint64_t(value.QuadPart);
     return t / frequency * 1000000000 + (t % frequency) * 1000000000 / frequency;
 #elif defined(__APPLE__)
-    static auto const base = [] {
-        mach_timebase_info_data_t b{};
-        mach_timebase_info(&b);
-        return b;
-    }();
-    auto t = mach_absolute_time();
-    return t / base.denom * base.numer + (t % base.denom) * base.numer / base.denom;
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch()

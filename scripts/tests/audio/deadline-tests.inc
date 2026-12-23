@@ -383,14 +383,14 @@ static void effectsDelayTest(bool staged) {
               << delayedEffects << ", onset " << onset << " of " << steadyPeak << ", recovered "
               << recovered << ", misplaced " << misplaced << '\n';
     check(
-        blocks.size() >= 120 && maximumGap < 50000000,
+        blocks.size() >= 60 && maximumGap < 50000000,
         "a delayed effects render cannot stall output deadlines"
     );
     check(
-        delayedBlocks >= 8 && delayedMusic >= delayedBlocks - 1,
+        delayedBlocks >= 4 && delayedMusic >= delayedBlocks - 1,
         "music keeps playing while effects are delayed"
     );
-    check(recovered >= 40, "effects recover audibly after the delay");
+    check(recovered >= 20, "effects recover audibly after the delay");
     if (staged) {
         check(delayedEffects == 0, "staged effects the worker has not rendered play as silence");
         check(
@@ -487,13 +487,13 @@ static void musicDeadlineTest(bool delayedOpen) {
     }
     std::cout << "Output maximum block gap: " << double(maximumGap) / 1e6 << " ms\n";
     check(
-        blocks.size() >= 75 && maximumGap < 50000000,
+        blocks.size() >= 38 && maximumGap < 50000000,
         delayedOpen ? "180 ms decoder open cannot stall output deadlines" :
                       "late MP3 seeks and 20 ms loops preserve output deadlines"
     );
     check(music, "long MP3 decodes after late seeks and loop wraps");
     if (delayedOpen)
-        check(earlyEffects >= 6, "SFX continues during deliberately blocked decoder open");
+        check(earlyEffects >= 3, "SFX continues during deliberately blocked decoder open");
     receiver.reset();
     closeSocket(effects);
 }

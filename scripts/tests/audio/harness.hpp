@@ -27,7 +27,9 @@ static int captureSend(
 }
 
 #define sendto captureSend
+#define OBS_JUKEBOX_TEST_FORCE_BRIDGE_UDP 1
 #include "../../../src/Bridge.cpp"
+#undef OBS_JUKEBOX_TEST_FORCE_BRIDGE_UDP
 #undef sendto
 
 static int failures = 0;
