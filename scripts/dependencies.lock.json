@@ -2,11 +2,11 @@
   "sources": {
     "geode-sdk": [
       "https://github.com/geode-sdk/geode.git",
-      "2c0cff17d903d2dff7e416e63a009e7cd6f9039a"
+      "04a228ee2f1e3243353ec741bb5d990c892a2ba1"
     ],
     "bindings": [
       "https://github.com/geode-sdk/bindings.git",
-      "c6ebc0888048bebfb55dabb91b9676604317208e"
+      "f305e225d59e1b21aef383278d8aa69d106fab33"
     ],
     "obs-sdk": [
       "https://github.com/obsproject/obs-studio.git",
@@ -19,22 +19,22 @@
   },
   "assets": {
     "geode-win": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/geode-v6.1.0-win.zip",
-      "sha256": "12004e235b88a04c48b1c6d79c29e98225be97e01440194f4724e4ec8142bf1d",
-      "destination": "geode-windows-6.1.0",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.2.0/geode-v6.2.0-win.zip",
+      "sha256": "47f1d2b81d16da75aac11e0346124be14bb5370457eef935eee3d49e57551209",
+      "destination": "geode-windows-6.2.0",
       "platform": "windows",
       "kind": "zip"
     },
     "geode-mac": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/geode-v6.1.0-mac.zip",
-      "sha256": "e3a50087cec0cc29621a0e5c198e623b039f4d70f03b9aa043516a8a0f17d608",
-      "destination": "geode-macos-6.1.0",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.2.0/geode-v6.2.0-mac.zip",
+      "sha256": "7ca49c4e581114ede2a4f517ccdaf46239e6fec84e617996760f3f7facb8b6df",
+      "destination": "geode-macos-6.2.0",
       "platform": "mac",
       "kind": "zip"
     },
     "resources": {
-      "url": "https://github.com/geode-sdk/geode/releases/download/v6.1.0/resources.zip",
-      "sha256": "698aef3de299f74cda8f1de14b7b06b604cf44546b37e668cf9ad795da290466",
+      "url": "https://github.com/geode-sdk/geode/releases/download/v6.2.0/resources.zip",
+      "sha256": "074043ac18b324986cfbe3cf64ac083cf93cbc0068163b77193b2d540fffe53f",
       "destination": "geode-resources",
       "platform": "all",
       "kind": "zip"
@@ -62,7 +62,7 @@
     }
   },
   "images": {
-    "geode-windows": "ghcr.io/geode-sdk/geode:windows-6.1.0@sha256:7df74c5a3006d47b04ffdee966bc9df1528a56993b50a13ed221362fc17789a4",
-    "geode-macos": "ghcr.io/geode-sdk/geode:macos-6.1.0@sha256:44bd2a83b4deb77f1dd9c2460ee44a236c957bcfbd9e764988046e137300a046"
+    "geode-windows": "ghcr.io/geode-sdk/geode:windows-6.2.0@sha256:edc7113820f87cfb3a308cd035a45fb3c8583b6f7f20e8c9de9b69dcf6929286",
+    "geode-macos": "ghcr.io/geode-sdk/geode:macos-6.2.0@sha256:0749ca2b40bb0187130a5103653fd0d6d886b55dcf45c8c885ba9b91470e5ba0"
   }
 }
