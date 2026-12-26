@@ -252,7 +252,7 @@ static class Engine
 		return versions.Count == 1 ? versions.First() : null;
 	}
 	// mod.json's "geode"; Geode loads the mod on that major at that minor or later.
-	internal const string TargetGeode = "6.1.0";
+	internal const string TargetGeode = "6.2.0";
 	static readonly string[] Target = TargetGeode.Split('.');
 	internal static bool GeodeSupported(string version)
 	{

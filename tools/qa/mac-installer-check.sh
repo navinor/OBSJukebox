@@ -50,7 +50,7 @@ reject_mods() {
 # major, plus the 6.0 minor below the floor, prove the installer rejects an incompatible Geode before
 # mutating anything.
 for qa_version in 5.9.9 6.0.0 7.0.0; do
-    /usr/bin/env QA_VERSION="$qa_version" /usr/bin/perl -0pe 's/"6\.1\.0"/"$ENV{QA_VERSION}"/g' "$qa_payload/payload/geode/Geode.dylib" > "$qa_gd/Contents/Frameworks/Geode.dylib"
+    /usr/bin/env QA_VERSION="$qa_version" /usr/bin/perl -0pe 's/"6\.2\.0"/"$ENV{QA_VERSION}"/g' "$qa_payload/payload/geode/Geode.dylib" > "$qa_gd/Contents/Frameworks/Geode.dylib"
     qa_before=$(shasum -a 256 "$qa_gd/Contents/Frameworks/Geode.dylib" "$qa_gd/Contents/Frameworks/libfmod.dylib")
     if run_install > "$qa_root/reject-$qa_version.log" 2>&1; then
         print "Incompatible Geode $qa_version incorrectly accepted"
