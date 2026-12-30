@@ -1,5 +1,6 @@
 #pragma once
 #include "Bridge.hpp"
+#include "PlaybackIdentity.hpp"
 #include <Geode/Geode.hpp>
 
 namespace separate_song::jukebox_link {
@@ -24,6 +25,8 @@ struct MusicSource {
 
 using LevelSongs = std::vector<int>;
 LevelSongs snapshotSongs(GJGameLevel* level);
-void fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source);
+SongPreview preview(int id);
+SongPreview preview(LevelSongs const& songs, MusicSource const& source);
+bool fill(Snapshot& state, LevelSongs const* songs, MusicSource const& source, double levelOffset);
 Readiness prepare(GJGameLevel* level, bool retry = false);
 } // namespace separate_song::jukebox_link

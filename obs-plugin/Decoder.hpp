@@ -1,5 +1,5 @@
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
     #include "WindowsMediaDecoder.hpp"
 #endif
 #define MA_NO_DEVICE_IO
@@ -21,7 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
     #include <memory>
 #endif
 // A colon before any separator is a URL scheme, bar a drive letter.
@@ -55,7 +55,7 @@ class Decoder {
     ma_uint32 leadFrames = 0;
     ma_uint32 sampleRate = 48000;
     ma_uint64 silence = 0;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
     std::unique_ptr<WindowsMediaDecoder> windowsDecoder;
 #endif
     std::array<float, 16384> cache{};
@@ -92,7 +92,7 @@ public:
 #ifdef OBS_JUKEBOX_QA
         if (opened) --testOpenHandles;
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
         if (windowsDecoder) windowsDecoder.reset();
         else
 #endif
@@ -163,7 +163,7 @@ public:
 #endif
         }
         opened = result == MA_SUCCESS;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
         if (!opened) {
             auto fallback = std::make_unique<WindowsMediaDecoder>();
             if (fallback->open(wide)) {
@@ -173,7 +173,7 @@ public:
         }
 #endif
         if (opened) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
             if (windowsDecoder) {
                 sampleRate = 48000;
                 lengthFrames = windowsDecoder->lengthInFrames();
@@ -192,7 +192,7 @@ public:
         if (opened) ++testOpenHandles;
 #endif
         if (!opened) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
             error =
                 "Cannot decode this song. Use MP3, WAV, FLAC, Ogg Vorbis, AAC, M4A or uncompressed "
                 "AIFF.";
@@ -227,6 +227,11 @@ public:
         return opened && lengthFrames && std::isfinite(seconds) && seconds >= 0 &&
             seconds * double(sampleRate) + double(sampleRate) * .1 <
             double(lengthFrames) + leadFrames;
+    }
+
+    bool pastEnd(double seconds) const {
+        return opened && lengthFrames && std::isfinite(seconds) && seconds >= 0 &&
+            seconds * double(sampleRate) >= double(lengthFrames) + leadFrames;
     }
 
     bool seek(double seconds) {
@@ -270,7 +275,7 @@ public:
             (!lengthFrames || songFrame < double(lengthFrames) + leadFrames);
         if (valid) {
             ma_uint64 const target = songFrame > leadFrames ? ma_uint64(songFrame - leadFrames) : 0;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
             if (windowsDecoder) valid = windowsDecoder->seek(seconds);
             else
 #endif
@@ -341,7 +346,7 @@ private:
 #ifdef OBS_JUKEBOX_QA
                 if (!testStarved && !testStarveAllReads.load()) {
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OBS_JUKEBOX_WAVEFORM)
                     if (windowsDecoder)
                         got = windowsDecoder->read(cache.data() + count * 2, cacheFrames - count);
                     else

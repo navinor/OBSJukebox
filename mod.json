@@ -32,11 +32,6 @@
       "default": "Both game and OBS",
       "one-of": ["Both game and OBS", "Just OBS"]
     },
-    "offset": {
-      "type": "custom:obs-offset",
-      "name": "Song offset (seconds)",
-      "default": 0.0
-    },
     "update-mode": {
       "type": "string",
       "name": "Updates",

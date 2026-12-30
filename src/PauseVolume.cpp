@@ -1,6 +1,9 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/ui/BasedButtonSprite.hpp>
+#include <Geode/ui/GeodeUI.hpp>
 #include "ObsVolume.hpp"
+#include "PauseSettings.hpp"
 #include <algorithm>
 
 using namespace geode::prelude;
@@ -38,6 +41,17 @@ class $modify(ObsJukeboxPauseVolume, PauseLayer) {
 
     void customSetup() {
         PauseLayer::customSetup();
+        if (auto menu = getChildByIDRecursive("right-button-menu")) {
+            auto logo = CircleButtonSprite::create(createModLogo(Mod::get()));
+            logo->setTopRelativeScale(1.22f);
+            logo->setScale(26.f / logo->getContentWidth());
+            auto item = CCMenuItemSpriteExtra::create(
+                logo, this, menu_selector(ObsJukeboxPauseVolume::onSettings)
+            );
+            item->setID("settings-button"_spr);
+            menu->addChild(item);
+            menu->updateLayout();
+        }
         auto fields = m_fields.self();
         // Node IDs (a required dependency) names these. If another mod removes or replaces them,
         // the checks below leave the pause menu alone.
@@ -95,6 +109,10 @@ class $modify(ObsJukeboxPauseVolume, PauseLayer) {
         );
         menu->addChild(button);
         layer->addChild(menu, 10);
+    }
+
+    void onSettings(CCObject*) {
+        pause_settings::show();
     }
 
     void onVolumeTarget(CCObject*) {

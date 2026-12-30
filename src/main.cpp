@@ -5,13 +5,12 @@
 #include <Geode/modify/CCDirector.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/LevelPage.hpp>
-#include <Geode/modify/LevelSelectLayer.hpp>
 #include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include "Bridge.hpp"
 #include "JukeboxLink.hpp"
 #include "AudioTap.hpp"
-#include "OffsetSetting.hpp"
+#include "PauseSettings.hpp"
 #include "ObsVolume.hpp"
 #include "LevelIdentity.hpp"
 #include "PlaybackIdentity.hpp"
@@ -36,7 +35,7 @@ static Snapshot state;
 static std::optional<jukebox_link::LevelSongs> playingSongs;
 static PlayLayer* activePlayLayer = nullptr;
 static std::string offsetLevel;
-static bool loadingOffset = false;
+static double levelOffset = 0;
 static bool enabled = true;
 static bool pitchJustObs = false;
 
@@ -187,24 +186,47 @@ static void selectOffsetLevel(GJGameLevel* level) {
     auto key = levelOffsetKey(level);
     if (key == offsetLevel && level) return;
     offsetLevel = std::move(key);
-    offset_setting::selectLevel(
-        level ? (std::string(level->m_levelName).empty() ? "Unnamed level" :
-                                                           std::string(level->m_levelName)) :
-                ""
-    );
     auto values =
         Mod::get()->getSavedValue<matjson::Value>("obs-level-offsets", matjson::Value::object());
     double value = offsetLevel.empty() ? 0.0 : values[offsetLevel].asDouble().unwrapOr(0.0);
-    loadingOffset = true;
-    offset_setting::setValue(std::isfinite(value) ? value : 0.0);
-    loadingOffset = false;
+    levelOffset = std::isfinite(value) ? value : 0.0;
+}
+
+double separate_song::pause_settings::offset() {
+    return levelOffset;
+}
+
+void separate_song::pause_settings::saveOffset(double value) {
+    if (offsetLevel.empty() || value == levelOffset) return;
+    auto values =
+        Mod::get()->getSavedValue<matjson::Value>("obs-level-offsets", matjson::Value::object());
+    values[offsetLevel] = value;
+    Mod::get()->setSavedValue("obs-level-offsets", values);
+    levelOffset = value;
+}
+
+SongPreview separate_song::pause_settings::pausedSongs() {
+    auto play = activePlayLayer ? activePlayLayer : PlayLayer::get();
+    if (!play || !play->m_level) return {};
+    if (offsetLevel.empty()) selectOffsetLevel(play->m_level);
+    auto const songs = playingSongs ? *playingSongs : jukebox_link::snapshotSongs(play->m_level);
+    if (songs.empty()) return {};
+    std::optional<SongPreview> fallback;
+    for (auto const& [id, voice] : voices) {
+        if (voice.source.path.empty()) continue;
+        auto result = jukebox_link::preview(songs, voice.source);
+        if (result.status == ReplacementStatus::Separate) return result;
+        if (!fallback || result.status == ReplacementStatus::Checking) fallback = std::move(result);
+    }
+    if (fallback) return *fallback;
+    return jukebox_link::preview(songs.front());
 }
 
 static void settings(Snapshot& snapshot) {
     snapshot.enabled = enabled;
     snapshot.musicVolume = obs_volume::music();
     snapshot.effectsVolume = obs_volume::effects();
-    snapshot.offset = playingSongs ? offset_setting::value() : 0.0;
+    snapshot.offset = 0;
 }
 
 static std::vector<ObservedDsp>& dspScratch() {
@@ -585,7 +607,8 @@ static bool sampleChannel(FMODAudioEngine* engine, int id, FMODMusic& music, GJB
     out.status = out.playing ? "Playing" : "Paused";
     out.level = state.level;
     out.attempt = state.attempt;
-    if (play) jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
+    if (play)
+        jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source, levelOffset);
     else {
         if (newVoice || out.path.empty())
             out.path = CCFileUtils::get()->fullPathForFilename(music.m_filePath.c_str(), false);
@@ -663,7 +686,7 @@ static void sampleMusic(PlayLayer* play) {
                 out.fadeCount = count;
             }
             settings(out);
-            jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source);
+            jukebox_link::fill(out, playingSongs ? &*playingSongs : nullptr, voice.source, levelOffset);
             applyObservedStages(out, voice);
             if (id == 0 || state.song.empty()) state.song = out.song;
             bridge().publish(out);
@@ -722,7 +745,6 @@ static void sampleMusicOutsideLevels() {
 }
 
 $on_mod(Loaded) {
-    offset_setting::initialize();
     enabled = Mod::get()->getSettingValue<bool>("enabled");
     pitchJustObs = Mod::get()->getSettingValue<std::string>("pitch-shift") == "Just OBS";
     audio_tap::enable(enabled);
@@ -733,18 +755,6 @@ $on_mod(Loaded) {
     listenForSettingChanges<std::string>("pitch-shift", [](std::string value) {
         pitchJustObs = value == "Just OBS";
     });
-    SettingChangedEventV3(Mod::get(), "offset")
-        .listen([](std::shared_ptr<SettingV3> setting) {
-            auto offset = std::dynamic_pointer_cast<offset_setting::OffsetSetting>(setting);
-            if (!offset || loadingOffset || offsetLevel.empty()) return;
-            auto values = Mod::get()->getSavedValue<matjson::Value>(
-                "obs-level-offsets", matjson::Value::object()
-            );
-            values[offsetLevel] = offset->getValue();
-            Mod::get()->setSavedValue("obs-level-offsets", values);
-        })
-        .leak();
-    selectOffsetLevel(nullptr);
     jukebox_link::initialize();
     settings(state);
     if (!bridge().start()) log::error("OBS Jukebox could not open its OBS link.");
@@ -882,7 +892,7 @@ class $modify(SeparateSongPlay, PlayLayer) {
         // A switcher can reuse this layer without a scene-enter or resume callback, so reclaim only
         // the live layer, never one retained by an outgoing scene.
         if (activePlayLayer != this && PlayLayer::get() == this && isRunning()) activateLink();
-        if (m_fields->observedLevel != m_level) {
+        if (m_fields->observedLevel != m_level || (m_level && !playingSongs)) {
             m_fields->observedLevel = m_level;
             if (m_level) playingSongs = jukebox_link::snapshotSongs(m_level);
             else playingSongs.reset();
@@ -955,46 +965,25 @@ static void prepareOBS(GJGameLevel* level) {
 }
 
 class $modify(SeparateSongInfo, LevelInfoLayer) {
-    bool init(GJGameLevel* level, bool challenge) {
-        if (!LevelInfoLayer::init(level, challenge)) return false;
-        selectOffsetLevel(level);
-        return true;
-    }
-
     void onPlay(CCObject* sender) {
-        selectOffsetLevel(m_level);
         prepareOBS(m_level);
         LevelInfoLayer::onPlay(sender);
-        // GD stops the menu song through FMOD here and loads the level before the next sample.
-        sampleMusicOutsideLevels();
+        if (!activePlayLayer) sampleMusicOutsideLevels();
     }
 };
 
 class $modify(SeparateSongPage, LevelPage) {
-    bool init(GJGameLevel* level) {
-        if (!LevelPage::init(level)) return false;
-        selectOffsetLevel(level);
-        return true;
-    }
-
     void onPlay(CCObject* sender) {
-        selectOffsetLevel(m_level);
         prepareOBS(m_level);
         LevelPage::onPlay(sender);
-        sampleMusicOutsideLevels(); // as in LevelInfoLayer::onPlay
+        if (!activePlayLayer) sampleMusicOutsideLevels();
     }
 };
 
 class $modify(SeparateSongEdit, EditLevelLayer) {
-    bool init(GJGameLevel* level) {
-        if (!EditLevelLayer::init(level)) return false;
-        selectOffsetLevel(level);
-        return true;
-    }
-
     void onPlay(CCObject* sender) {
         EditLevelLayer::onPlay(sender);
-        sampleMusicOutsideLevels(); // as in LevelInfoLayer::onPlay
+        if (!activePlayLayer) sampleMusicOutsideLevels();
     }
 };
 
@@ -1005,25 +994,6 @@ class $modify(SeparateSongEditor, LevelEditorLayer) {
         selectOffsetLevel(level);
         jukebox_link::prepare(level);
         return true;
-    }
-};
-
-class $modify(SeparateSongLevelSelect, LevelSelectLayer) {
-    void selectCurrentOffset() {
-        if (!m_scrollLayer || !m_scrollLayer->m_pages || !m_scrollLayer->m_pages->count()) return;
-        auto page = static_cast<LevelPage*>(m_scrollLayer->getPage(m_scrollLayer->m_page));
-        if (page) selectOffsetLevel(page->m_level);
-    }
-
-    bool init(int page) {
-        if (!LevelSelectLayer::init(page)) return false;
-        selectCurrentOffset();
-        return true;
-    }
-
-    void scrollLayerMoved(CCPoint position) {
-        LevelSelectLayer::scrollLayerMoved(position);
-        selectCurrentOffset();
     }
 };
 
@@ -1061,14 +1031,8 @@ $on_mod(Loaded) {
 }
 
 class $modify(SeparateSongMenu, MenuLayer) {
-    void onEnter() {
-        MenuLayer::onEnter();
-        selectOffsetLevel(nullptr);
-    }
-
     bool init() {
         if (!MenuLayer::init()) return false;
-        selectOffsetLevel(nullptr);
         publish("Ready", false);
         jukebox_link::showVersionNotice();
         updater::onMainMenu(this);
